@@ -1,9 +1,8 @@
 //! Fixed-size byte echo with the same request timing as the native v3 runner.
 
 use crate::load::RateSchedule;
-use crate::{BenchResult, Options, Result};
+use crate::{BenchResult, Options, Result, Stream};
 use hdrhistogram::Histogram;
-use libfabric_io::ByteStream;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
@@ -43,7 +42,7 @@ async fn sample(warmup: Instant, end: Instant) -> io::Result<(f64, u64)> {
 }
 
 pub async fn measure(
-    streams: Vec<ByteStream>,
+    streams: Vec<Stream>,
     opts: &Options,
     warmup: u64,
     duration: u64,
@@ -59,14 +58,16 @@ pub async fn measure(
     let rate = target_rps.map(|r| r as f64 / opts.connections as f64);
     let mut tasks = JoinSet::new();
     for stream in streams {
-        tasks.spawn_local(stream_client_conn(
-            stream,
-            payload.clone(),
-            opts.in_flight,
-            start,
-            end,
-            rate,
-        ));
+        let payload = payload.clone();
+        let depth = opts.in_flight;
+        match stream {
+            Stream::Local(io) => {
+                tasks.spawn_local(stream_client_conn(io, payload, depth, start, end, rate))
+            }
+            Stream::Shared(io) => {
+                tasks.spawn(stream_client_conn(io, payload, depth, start, end, rate))
+            }
+        };
     }
     let mut merged = histogram();
     while let Some(done) = tasks.join_next().await {
@@ -148,7 +149,7 @@ async fn stream_client_conn(
     Ok(hist)
 }
 
-pub async fn stream_echo_conn(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
+pub async fn stream_echo_conn(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> Result {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = stream.read(&mut buf).await?;

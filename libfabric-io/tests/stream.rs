@@ -562,6 +562,13 @@ async fn duplex(ep: Endpoint) -> Result {
 
 #[cfg(feature = "tokio")]
 async fn duplex_stream((stream, driver): (ByteStream, StreamDriver), max_write: usize) -> Result {
+    let (io, progress) = tokio::join!(duplex_io(stream, max_write), driver.run_tokio());
+    progress?;
+    io
+}
+
+#[cfg(feature = "tokio")]
+async fn duplex_io<M: libfabric_io::Threading>(stream: ByteStream<M>, max_write: usize) -> Result {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let (mut reader, mut writer) = tokio::io::split(stream);
     let send = async move {
@@ -579,11 +586,45 @@ async fn duplex_stream((stream, driver): (ByteStream, StreamDriver), max_write: 
         assert_eq!(data, vec![0x5a; 1_100_000]);
         std::io::Result::Ok(())
     };
-    let (sent, received, progress) = tokio::join!(send, recv, driver.run_tokio());
-    progress?;
+    let (sent, received) = tokio::join!(send, recv);
     sent?;
     received?;
     Ok(())
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn shared_streams_interoperate_with_local_drivers() -> Result {
+    async fn shared(ep: Endpoint) -> Result {
+        let (stream, driver) = if ep.domain().supports_rma() {
+            ep.into_shared_credit_ring()?
+        } else {
+            ep.into_shared_stream()?
+        };
+        let progress = tokio::spawn(driver.run_tokio());
+        tokio::spawn(duplex_io(stream, 64 * 1024)).await??;
+        progress.await??;
+        Ok(())
+    }
+    pair(c"tcp", true, shared, duplex)?;
+    ring_pair(c"tcp", true, shared, duplex)
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn shared_read_ring_drives_io_on_another_thread() -> Result {
+    async fn exchange(ep: Endpoint) -> Result {
+        let (stream, driver) = ep.into_shared_read_ring()?;
+        let progress = std::thread::spawn(move || {
+            run(async {
+                driver.run_tokio().await?;
+                Ok(())
+            })
+        });
+        duplex_io(stream, 4096).await?;
+        progress.join().unwrap()
+    }
+    ring_pair(c"verbs", true, exchange, exchange)
 }
 
 #[cfg(feature = "tokio")]

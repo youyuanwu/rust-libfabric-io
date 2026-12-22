@@ -2,16 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{AsyncEndpoint, CompletionDriver, Endpoint, Error, Received, Result};
+use crate::threading::Access;
+use crate::{AsyncEndpoint, CompletionDriver, Endpoint, Error, Local, Received, Result, Threading};
 use futures_io::{AsyncRead, AsyncWrite};
 use futures_util::future::try_join;
 use futures_util::task::AtomicWaker;
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::pin::{Pin, pin};
-use std::rc::Rc;
 use std::task::{Context, Poll};
 
 mod credit;
@@ -39,6 +38,7 @@ struct State {
     spare: Vec<Vec<u8>>,
     offset: usize,
     consumed: u32,
+    read_tail: usize,
     // Empty means writable, nonempty means queued, None means posted.
     output: Option<Vec<u8>>,
     sealed: bool,
@@ -49,51 +49,51 @@ struct State {
     post_error: Option<Error>,
 }
 
-#[derive(Default)]
-enum Transport {
-    #[default]
+enum Transport<M: Threading> {
     Messages,
     Credit(credit::Ring),
-    Read(Box<read::Ring>),
+    Read(Box<read::Ring<M>>),
 }
 
-#[derive(Default)]
-struct Shared {
-    state: RefCell<State>,
-    transport: Transport,
+struct Shared<M: Threading> {
+    state: M::Lock<State>,
+    transport: Transport<M>,
     reader: AtomicWaker,
     writer: AtomicWaker,
     progress: AtomicWaker,
 }
 
-impl Shared {
+impl<M: Threading> Shared<M> {
     fn fail(&self, kind: io::ErrorKind) {
-        self.state.borrow_mut().failure.get_or_insert(kind);
+        self.state.access().failure.get_or_insert(kind);
         self.reader.wake();
         self.writer.wake();
         self.progress.wake();
     }
 }
 
-/// A thread-local, full-duplex byte stream. Drive its [`StreamDriver`] concurrently.
+/// A full-duplex byte stream. Drive its [`StreamDriver`] concurrently.
 /// Dropping the stream seals writes and discards unread bytes; it does not abort.
-pub struct ByteStream(Rc<Shared>);
+pub struct ByteStream<M: Threading = Local>(M::Ptr<Shared<M>>);
 
 /// Owns protocol progress and completion polling, including after the stream is dropped.
 #[must_use = "drive run() or run_tokio() alongside stream I/O"]
-pub struct StreamDriver {
-    protocol: Protocol,
-    completions: CompletionDriver,
+pub struct StreamDriver<M: Threading = Local> {
+    protocol: Protocol<M>,
+    completions: CompletionDriver<M>,
 }
 
-struct Protocol {
-    shared: Rc<Shared>,
-    endpoint: AsyncEndpoint,
+struct Protocol<M: Threading> {
+    shared: M::Ptr<Shared<M>>,
+    endpoint: AsyncEndpoint<M>,
     role: Role,
     finished: bool,
 }
 
-async fn receive(ep: &AsyncEndpoint, len: usize) -> Result<crate::Submitted<Received>> {
+async fn receive<M: Threading>(
+    ep: &AsyncEndpoint<M>,
+    len: usize,
+) -> Result<crate::Submitted<Received, M>> {
     ep.admit(
         vec![0; len],
         crate::endpoint::Operation::Recv,
@@ -122,10 +122,31 @@ impl Endpoint {
         self.stream(|ep| Ok(Transport::Read(Box::new(read::Ring::new(ep)?))))
     }
 
-    fn stream(
+    /// Like [`Self::into_stream`], with a movable stream and driver.
+    pub fn into_shared_stream(
+        self,
+    ) -> Result<(ByteStream<crate::Shared>, StreamDriver<crate::Shared>)> {
+        self.stream(|_| Ok(Transport::Messages))
+    }
+
+    /// Like [`Self::into_credit_ring`], with a movable stream and driver.
+    pub fn into_shared_credit_ring(
+        self,
+    ) -> Result<(ByteStream<crate::Shared>, StreamDriver<crate::Shared>)> {
+        self.stream(|ep| credit::Ring::new(ep).map(Transport::Credit))
+    }
+
+    /// Like [`Self::into_read_ring`], with a movable stream and driver.
+    pub fn into_shared_read_ring(
+        self,
+    ) -> Result<(ByteStream<crate::Shared>, StreamDriver<crate::Shared>)> {
+        self.stream(|ep| Ok(Transport::Read(Box::new(read::Ring::new(ep)?))))
+    }
+
+    fn stream<M: Threading>(
         mut self,
-        prepare: impl FnOnce(&mut Self) -> Result<Transport>,
-    ) -> Result<(ByteStream, StreamDriver)> {
+        prepare: impl FnOnce(&mut Self) -> Result<Transport<M>>,
+    ) -> Result<(ByteStream<M>, StreamDriver<M>)> {
         let role = self.stream_role.ok_or(Error::Unsupported(
             "streams require an ordered FI_EP_MSG endpoint with 64 KiB messages",
         ))?;
@@ -140,14 +161,19 @@ impl Endpoint {
             Transport::Credit(_) => credit::DEPTH,
             Transport::Read(_) => read::DEPTH,
         };
-        let (endpoint, completions) = self.into_async(depth)?;
-        let shared = Rc::new(Shared {
+        let (endpoint, completions) = self.into_mode::<M>(depth)?;
+        let state = State {
+            output: (!matches!(transport, Transport::Read(_)))
+                .then(|| Vec::with_capacity(FRAME_SIZE)),
+            ..State::default()
+        };
+        let shared = M::Ptr::from(Shared::<M> {
             transport,
-            ..Shared::default()
+            state: M::Lock::from(state),
+            reader: AtomicWaker::new(),
+            writer: AtomicWaker::new(),
+            progress: AtomicWaker::new(),
         });
-        if !matches!(shared.transport, Transport::Read(_)) {
-            shared.state.borrow_mut().output = Some(Vec::with_capacity(FRAME_SIZE));
-        }
         let protocol = Protocol {
             shared: shared.clone(),
             endpoint,
@@ -164,7 +190,7 @@ impl Endpoint {
     }
 }
 
-impl StreamDriver {
+impl<M: Threading> StreamDriver<M> {
     /// Run with runtime-independent busy polling.
     pub async fn run(self) -> Result<()> {
         self.protocol.drive(self.completions.run()).await
@@ -177,18 +203,18 @@ impl StreamDriver {
     }
 }
 
-impl Protocol {
+impl<M: Threading> Protocol<M> {
     async fn drive(mut self, completions: impl Future<Output = Result<()>>) -> Result<()> {
         let result = {
             let mut work = pin!(try_join(completions, self.exchange()));
             poll_fn(|cx| {
                 // The two protocol loops share this task; application I/O wakes it directly.
                 self.shared.progress.register(cx.waker());
-                if self.shared.state.borrow().failure.is_some() {
+                if self.shared.state.access().failure.is_some() {
                     let error = self
                         .shared
                         .state
-                        .borrow_mut()
+                        .access()
                         .post_error
                         .take()
                         .unwrap_or(Error::Closed);
@@ -241,7 +267,7 @@ impl Protocol {
     async fn receive(&self) -> Result<()> {
         loop {
             let buffer = poll_fn(|_| {
-                let mut state = self.shared.state.borrow_mut();
+                let mut state = self.shared.state.access();
                 if state.readable.len() == READ_AHEAD {
                     return Poll::Pending;
                 }
@@ -254,7 +280,7 @@ impl Protocol {
             }
             let fin = received.len == 0;
             {
-                let mut state = self.shared.state.borrow_mut();
+                let mut state = self.shared.state.access();
                 if fin {
                     state.peer_fin = true;
                 } else if state.released {
@@ -272,7 +298,7 @@ impl Protocol {
 
     async fn next_output(&self) -> Vec<u8> {
         poll_fn(|_| {
-            let mut state = self.shared.state.borrow_mut();
+            let mut state = self.shared.state.access();
             if !state.sealed && state.output.as_ref().is_some_and(Vec::is_empty) {
                 return Poll::Pending;
             }
@@ -284,7 +310,7 @@ impl Protocol {
     fn sent(&self, mut buffer: Vec<u8>, fin: bool) {
         buffer.clear();
         {
-            let mut state = self.shared.state.borrow_mut();
+            let mut state = self.shared.state.access();
             state.output = Some(buffer);
             state.fin_sent = fin;
         }
@@ -304,7 +330,7 @@ impl Protocol {
     }
 }
 
-impl Drop for Protocol {
+impl<M: Threading> Drop for Protocol<M> {
     fn drop(&mut self) {
         if !self.finished {
             self.shared.fail(io::ErrorKind::ConnectionAborted);
@@ -312,7 +338,7 @@ impl Drop for Protocol {
     }
 }
 
-impl ByteStream {
+impl<M: Threading> ByteStream<M> {
     /// Stop both directions without waiting for FIN. The driver performs teardown.
     pub fn abort(&self) {
         self.0.fail(io::ErrorKind::ConnectionAborted);
@@ -328,7 +354,7 @@ impl ByteStream {
             return Poll::Ready(Ok(0));
         }
         self.0.reader.register(cx.waker());
-        let mut state = self.0.state.borrow_mut();
+        let mut state = self.0.state.access();
         let Some(msg) = state.readable.front() else {
             return if state.peer_fin {
                 Poll::Ready(Ok(0))
@@ -383,7 +409,7 @@ impl ByteStream {
             return Poll::Ready(Ok(0));
         }
         self.0.writer.register(cx.waker());
-        let mut state = self.0.state.borrow_mut();
+        let mut state = self.0.state.access();
         if state.sealed || state.failure.is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -409,7 +435,7 @@ impl ByteStream {
 
     fn poll_drain(&self, cx: &mut Context<'_>, shutdown: bool) -> Poll<io::Result<()>> {
         self.0.writer.register(cx.waker());
-        let mut state = self.0.state.borrow_mut();
+        let mut state = self.0.state.access();
         if state.failure.is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -431,10 +457,10 @@ impl ByteStream {
     }
 }
 
-impl Drop for ByteStream {
+impl<M: Threading> Drop for ByteStream<M> {
     fn drop(&mut self) {
         {
-            let mut state = self.0.state.borrow_mut();
+            let mut state = self.0.state.access();
             state.released = true;
             state.sealed = true;
             state.consumed = state.consumed.wrapping_add(state.readable.len() as u32);
@@ -447,7 +473,7 @@ impl Drop for ByteStream {
     }
 }
 
-impl AsyncRead for ByteStream {
+impl<M: Threading> AsyncRead for ByteStream<M> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -457,7 +483,7 @@ impl AsyncRead for ByteStream {
     }
 }
 
-impl AsyncWrite for ByteStream {
+impl<M: Threading> AsyncWrite for ByteStream<M> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -484,7 +510,7 @@ impl AsyncWrite for ByteStream {
 }
 
 #[cfg(feature = "tokio")]
-impl tokio::io::AsyncRead for ByteStream {
+impl<M: Threading> tokio::io::AsyncRead for ByteStream<M> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -496,7 +522,7 @@ impl tokio::io::AsyncRead for ByteStream {
 }
 
 #[cfg(feature = "tokio")]
-impl tokio::io::AsyncWrite for ByteStream {
+impl<M: Threading> tokio::io::AsyncWrite for ByteStream<M> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

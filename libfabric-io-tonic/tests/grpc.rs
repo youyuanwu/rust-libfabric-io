@@ -74,7 +74,47 @@ async fn echo(channel: Channel, payload: Vec<u8>) -> TestResult {
     Ok(())
 }
 
-fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool) -> TestResult {
+type Progress = Pin<Box<dyn Future<Output = TestResult>>>;
+
+fn connection(
+    ep: libfabric_io::Endpoint,
+    protocol: Protocol,
+    fd: bool,
+    shared: bool,
+) -> libfabric_io::Result<(FabricStream, Progress)> {
+    if shared {
+        let (stream, driver) = FabricStream::new_shared(ep, protocol)?;
+        let progress = tokio::spawn(async move {
+            if fd {
+                driver.run_tokio().await
+            } else {
+                driver.run().await
+            }
+        });
+        Ok((
+            stream,
+            Box::pin(async move {
+                progress.await??;
+                Ok(())
+            }),
+        ))
+    } else {
+        let (stream, driver) = FabricStream::new(ep, protocol)?;
+        Ok((
+            stream,
+            Box::pin(async move {
+                if fd {
+                    driver.run_tokio().await?
+                } else {
+                    driver.run().await?
+                }
+                Ok(())
+            }),
+        ))
+    }
+}
+
+fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool, shared: bool) -> TestResult {
     let rma = !matches!(protocol, Protocol::SendRecv);
     let info = if provider == c"verbs" {
         let Some(info) = FabricInfo::local_ipv4_rma()?.into_iter().find(|info| {
@@ -98,7 +138,7 @@ fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool) -> TestResult
     let mut listener = info.open()?.listen()?;
     let addr = listener.local_addr()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(if shared { 2 } else { 1 })
         .enable_all()
         .build()?;
     std::thread::scope(|scope| {
@@ -135,16 +175,9 @@ fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool) -> TestResult
                 } else {
                     fabric.connect(WAIT)?
                 };
-                let (stream, driver) = FabricStream::new(ep, protocol)?;
+                let (stream, driver) = connection(ep, protocol, fd, shared)?;
                 request.respond(Ok(stream))?;
-                timeout(WAIT, async {
-                    if fd {
-                        driver.run_tokio().await
-                    } else {
-                        driver.run().await
-                    }
-                })
-                .await??;
+                timeout(WAIT, driver).await??;
                 timeout(WAIT, calls).await???;
                 Ok(())
             })
@@ -155,7 +188,7 @@ fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool) -> TestResult
             } else {
                 listener.accept(WAIT)?
             };
-            let (stream, driver) = FabricStream::new(ep, protocol)?;
+            let (stream, driver) = connection(ep, protocol, fd, shared)?;
             let (accepted, streams) = incoming();
             accepted.send(Ok(stream)).await?;
             let server = tokio::spawn(
@@ -163,14 +196,7 @@ fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool) -> TestResult
                     .add_service(Echo(addr))
                     .serve_with_incoming(streams),
             );
-            timeout(WAIT, async {
-                if fd {
-                    driver.run_tokio().await
-                } else {
-                    driver.run().await
-                }
-            })
-            .await??;
+            timeout(WAIT, driver).await??;
             drop(accepted);
             timeout(WAIT, server).await???;
             TestResult::Ok(())
@@ -183,17 +209,24 @@ fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool) -> TestResult
 
 #[test]
 fn tcp_messages_busy() -> TestResult {
-    exercise(c"tcp", Protocol::SendRecv, false)
+    exercise(c"tcp", Protocol::SendRecv, false, false)
 }
 
 #[test]
 fn tcp_credit_fd() -> TestResult {
-    exercise(c"tcp", Protocol::CreditRing, true)
+    exercise(c"tcp", Protocol::CreditRing, true, false)
 }
 
 #[test]
 fn verbs_read_fd() -> TestResult {
-    exercise(c"verbs", Protocol::ReadRing, true)
+    exercise(c"verbs", Protocol::ReadRing, true, false)
+}
+
+#[test]
+fn shared_direct_grpc() -> TestResult {
+    exercise(c"tcp", Protocol::SendRecv, false, true)?;
+    exercise(c"tcp", Protocol::CreditRing, true, true)?;
+    exercise(c"verbs", Protocol::ReadRing, true, true)
 }
 
 #[tokio::test]

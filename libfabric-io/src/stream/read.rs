@@ -1,13 +1,14 @@
 //! Pipelined WRITE notifications with a sampled, byte-granular remote head.
 
 use super::{FRAME_SIZE, Frame, Protocol, READ_WRITE_SIZE, Role, Shared, State, receive};
+use crate::Threading;
 use crate::rma::{RingControl, RingMemory};
+use crate::threading::Access;
 use crate::{
     AsyncEndpoint, CqData, Endpoint, Error, Received, RemoteAccess, RemoteRegion, Result,
     Submitted, TrySubmitError,
 };
 use futures_util::future::try_join;
-use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
@@ -23,14 +24,13 @@ const MAGIC: &[u8; 4] = b"LFR1";
 const TOKEN: usize = 4 + 4 + 2 * 25;
 const FIN: u8 = 1;
 
-pub(super) struct Ring {
+pub(super) struct Ring<M: Threading> {
     pub(super) memory: RingMemory,
     control: RingControl,
-    tail: Cell<usize>,
-    sender: RefCell<Option<Sender>>,
+    sender: M::Lock<Option<Sender<M>>>,
 }
 
-impl Ring {
+impl<M: Threading> Ring<M> {
     pub(super) fn new(ep: &mut Endpoint) -> Result<Self> {
         if !ep.ordered_writes
             || !ep.ordered_fin
@@ -46,12 +46,11 @@ impl Ring {
         Ok(Self {
             control: RingControl::publish(ep)?,
             memory: RingMemory::publish(ep, CAPACITY)?,
-            tail: Cell::new(0),
-            sender: RefCell::new(None),
+            sender: M::Lock::from(None),
         })
     }
 
-    pub(super) async fn exchange(&self, protocol: &Protocol) -> Result<()> {
+    pub(super) async fn exchange(&self, protocol: &Protocol<M>) -> Result<()> {
         let ep = &protocol.endpoint;
         let token = receive(ep, TOKEN).await?;
         let mut posted = VecDeque::with_capacity(DEPTH - 1);
@@ -64,7 +63,7 @@ impl Ring {
         bytes.extend(self.control.descriptor().to_bytes());
         let (_, token) = try_join(ep.send(bytes), token).await?;
         let (data, control) = decode(token)?;
-        *self.sender.borrow_mut() = Some(Sender {
+        *self.sender.access() = Some(Sender {
             ep: ep.clone(),
             data,
             control,
@@ -101,11 +100,11 @@ impl Ring {
 
     pub(super) fn poll_write(
         &self,
-        shared: &Shared,
+        shared: &Shared<M>,
         cx: &mut Context<'_>,
         slices: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let mut guard = self.sender.borrow_mut();
+        let mut guard = self.sender.access();
         let Some(sender) = guard.as_mut() else {
             return Poll::Pending;
         };
@@ -118,7 +117,7 @@ impl Ring {
         drop(guard);
         if let Some(error) = error {
             let message = error.to_string();
-            shared.state.borrow_mut().post_error = Some(error);
+            shared.state.access().post_error = Some(error);
             shared.fail(io::ErrorKind::BrokenPipe);
             return Poll::Ready(accepted.ok_or_else(|| io::Error::other(message)));
         }
@@ -131,16 +130,16 @@ impl Ring {
 
     pub(super) fn flushed(&self) -> bool {
         self.sender
-            .borrow()
+            .access()
             .as_ref()
             .is_none_or(|sender| sender.writes.is_empty())
     }
 
-    async fn transmit(&self, protocol: &Protocol) -> Result<()> {
+    async fn transmit(&self, protocol: &Protocol<M>) -> Result<()> {
         let shared = &protocol.shared;
         poll_fn(|cx| {
-            let sealed = shared.state.borrow().sealed;
-            let mut guard = self.sender.borrow_mut();
+            let sealed = shared.state.access().sealed;
+            let mut guard = self.sender.access();
             let tx = guard.as_mut().unwrap();
             let mut wake = false;
             while let Some(ticket) = tx.writes.front_mut() {
@@ -174,7 +173,7 @@ impl Ring {
         })
         .await?;
         protocol.endpoint.send(vec![FIN]).await?;
-        protocol.shared.state.borrow_mut().fin_sent = true;
+        protocol.shared.state.access().fin_sent = true;
         protocol.shared.writer.wake();
         Ok(())
     }
@@ -182,7 +181,7 @@ impl Ring {
     fn head(&self, state: &State) -> usize {
         match state.readable.front() {
             Some(Frame::Slot { offset, .. }) => *offset,
-            None => self.tail.get(),
+            None => state.read_tail,
             _ => unreachable!("read ring contains only slots"),
         }
     }
@@ -194,8 +193,8 @@ impl Ring {
 
     async fn notifications(
         &self,
-        protocol: &Protocol,
-        mut posted: VecDeque<Submitted<Received>>,
+        protocol: &Protocol<M>,
+        mut posted: VecDeque<Submitted<Received, M>>,
     ) -> Result<()> {
         let shared = &protocol.shared;
         loop {
@@ -208,13 +207,13 @@ impl Ring {
                 {
                     return Err(Error::Unexpected("invalid read ring FIN"));
                 }
-                shared.state.borrow_mut().peer_fin = true;
+                shared.state.access().peer_fin = true;
                 shared.reader.wake();
                 return Ok(());
             };
             let offset = (word >> 16) as usize;
             let len = (word & 0xffff) as usize;
-            if offset != self.tail.get()
+            if offset != shared.state.access().read_tail
                 || len > READ_WRITE_SIZE
                 || len > CAPACITY - offset
                 || msg.remote_write_len != Some(len)
@@ -223,13 +222,13 @@ impl Ring {
                 return Err(Error::Unexpected("invalid read ring WRITE"));
             }
             posted.push_back(receive(&protocol.endpoint, 1).await?);
-            let mut state = shared.state.borrow_mut();
+            let mut state = shared.state.access();
             let used = (offset + CAPACITY - self.head(&state)) % CAPACITY;
             let span = if len == 0 { CAPACITY - offset } else { len };
             if used + span > LIMIT {
                 return Err(Error::Unexpected("read ring overrun"));
             }
-            self.tail.set((offset + span) % CAPACITY);
+            state.read_tail = (offset + span) % CAPACITY;
             if len != 0 && !state.released {
                 state.readable.push_back(Frame::Slot { offset, len });
             } else if state.readable.is_empty() {
@@ -307,17 +306,17 @@ impl Window {
     }
 }
 
-struct Sender {
-    ep: AsyncEndpoint,
+struct Sender<M: Threading> {
+    ep: AsyncEndpoint<M>,
     data: RemoteRegion,
     control: RemoteRegion,
     window: Window,
-    writes: VecDeque<Submitted<()>>,
-    sample: Option<Submitted<u32>>,
+    writes: VecDeque<Submitted<(), M>>,
+    sample: Option<Submitted<u32, M>>,
     refresh: bool,
 }
 
-impl Sender {
+impl<M: Threading> Sender<M> {
     fn refresh(&mut self, cx: &Context<'_>) -> Result<()> {
         if self.refresh {
             match self.ep.ring_head(self.control) {

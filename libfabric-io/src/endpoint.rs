@@ -689,6 +689,11 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
+    pub(crate) fn retain_storage(&mut self) {
+        std::mem::forget(self.mr.take());
+        std::mem::forget(std::mem::take(&mut self.data));
+    }
+
     pub(crate) fn sample(&self) -> Vec<u8> {
         self.data.clone()
     }

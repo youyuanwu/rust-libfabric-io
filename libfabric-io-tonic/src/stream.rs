@@ -1,4 +1,4 @@
-use libfabric_io::{ByteStream, Endpoint, Result, StreamDriver};
+use libfabric_io::{ByteStream, Endpoint, Result, Shared, StreamDriver};
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -24,14 +24,27 @@ pub struct FabricConnectInfo {
     pub remote_addr: SocketAddr,
 }
 
-/// Sendable tonic I/O backed by a bounded, in-process duplex pipe.
-/// Flush covers admission to the pipe. Shutdown waits for local protocol FIN.
-#[derive(Debug)]
+/// Sendable tonic I/O over either a local bridge or a shared byte stream.
 pub struct FabricStream {
-    io: DuplexStream,
     info: FabricConnectInfo,
-    peer_fin: Arc<AtomicBool>,
-    shutdown: Shutdown,
+    transport: Transport,
+}
+
+enum Transport {
+    Local {
+        io: DuplexStream,
+        peer_fin: Arc<AtomicBool>,
+        shutdown: Shutdown,
+    },
+    Direct(ByteStream<Shared>),
+}
+
+impl std::fmt::Debug for FabricStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FabricStream")
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -57,7 +70,8 @@ struct Bridge {
 
 impl FabricStream {
     /// Dedicate a freshly connected endpoint to gRPC. Keep the returned driver
-    /// local and pass only the stream to tonic.
+    /// local and pass only the stream to tonic. Flush covers admission to
+    /// the bounded pipe. Shutdown waits for local protocol FIN.
     pub fn new(endpoint: Endpoint, protocol: Protocol) -> Result<(Self, FabricDriver)> {
         let info = FabricConnectInfo {
             local_addr: endpoint.local_addr()?,
@@ -79,12 +93,38 @@ impl FabricStream {
         };
         Ok((
             Self {
-                io,
                 info,
-                peer_fin,
-                shutdown: Shutdown::Open(done),
+                transport: Transport::Local {
+                    io,
+                    peer_fin,
+                    shutdown: Shutdown::Open(done),
+                },
             },
             FabricDriver { driver, bridge },
+        ))
+    }
+
+    /// Direct tonic I/O without the local pipe. Both halves can move to
+    /// Tokio workers. Flush waits for the stream's local completions.
+    pub fn new_shared(
+        endpoint: Endpoint,
+        protocol: Protocol,
+    ) -> Result<(Self, StreamDriver<Shared>)> {
+        let info = FabricConnectInfo {
+            local_addr: endpoint.local_addr()?,
+            remote_addr: endpoint.peer_addr()?,
+        };
+        let (stream, driver) = match protocol {
+            Protocol::SendRecv => endpoint.into_shared_stream()?,
+            Protocol::CreditRing => endpoint.into_shared_credit_ring()?,
+            Protocol::ReadRing => endpoint.into_shared_read_ring()?,
+        };
+        Ok((
+            Self {
+                info,
+                transport: Transport::Direct(stream),
+            },
+            driver,
         ))
     }
 }
@@ -103,9 +143,13 @@ impl AsyncRead for FabricStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let (io, peer_fin) = match &mut self.transport {
+            Transport::Direct(stream) => return Pin::new(stream).poll_read(cx, buf),
+            Transport::Local { io, peer_fin, .. } => (io, peer_fin),
+        };
         let before = buf.remaining();
-        ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
-        if before != 0 && before == buf.remaining() && !self.peer_fin.load(Ordering::Acquire) {
+        ready!(Pin::new(io).poll_read(cx, buf))?;
+        if before != 0 && before == buf.remaining() && !peer_fin.load(Ordering::Acquire) {
             return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
         }
         Poll::Ready(Ok(()))
@@ -118,7 +162,10 @@ impl AsyncWrite for FabricStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, data)
+        match &mut self.transport {
+            Transport::Direct(stream) => Pin::new(stream).poll_write(cx, data),
+            Transport::Local { io, .. } => Pin::new(io).poll_write(cx, data),
+        }
     }
 
     fn poll_write_vectored(
@@ -126,37 +173,51 @@ impl AsyncWrite for FabricStream {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+        match &mut self.transport {
+            Transport::Direct(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Transport::Local { io, .. } => Pin::new(io).poll_write_vectored(cx, bufs),
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
+        match &self.transport {
+            Transport::Direct(stream) => stream.is_write_vectored(),
+            Transport::Local { io, .. } => io.is_write_vectored(),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let (io, shutdown) = match &mut self.transport {
+            Transport::Direct(stream) => return Pin::new(stream).poll_flush(cx),
+            Transport::Local { io, shutdown, .. } => (io, shutdown),
+        };
         // The pipe's own flush is a no-op, including after its reader died.
-        if let Shutdown::Open(done) = &mut self.shutdown {
+        if let Shutdown::Open(done) = shutdown {
             match done.try_recv() {
-                Ok(()) => self.shutdown = Shutdown::Done,
-                Err(oneshot::error::TryRecvError::Closed) => self.shutdown = Shutdown::Failed,
+                Ok(()) => *shutdown = Shutdown::Done,
+                Err(oneshot::error::TryRecvError::Closed) => *shutdown = Shutdown::Failed,
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
         }
-        if matches!(self.shutdown, Shutdown::Failed) {
+        if matches!(shutdown, Shutdown::Failed) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        Pin::new(&mut self.io).poll_flush(cx)
+        Pin::new(io).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(Pin::new(&mut self.io).poll_shutdown(cx))?;
-        if let Shutdown::Open(done) = &mut self.shutdown {
-            self.shutdown = match ready!(Pin::new(done).poll(cx)) {
+        let (io, shutdown) = match &mut self.transport {
+            Transport::Direct(stream) => return Pin::new(stream).poll_shutdown(cx),
+            Transport::Local { io, shutdown, .. } => (io, shutdown),
+        };
+        ready!(Pin::new(io).poll_shutdown(cx))?;
+        if let Shutdown::Open(done) = shutdown {
+            *shutdown = match ready!(Pin::new(done).poll(cx)) {
                 Ok(()) => Shutdown::Done,
                 Err(_) => Shutdown::Failed,
             };
         }
-        if matches!(self.shutdown, Shutdown::Failed) {
+        if matches!(shutdown, Shutdown::Failed) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         Poll::Ready(Ok(()))

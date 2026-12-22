@@ -54,11 +54,26 @@ python3 libfabric-io-bench/local.py --build device=rxe0 \
 Omit `--build` to reuse release binaries. The default is one read-ring
 connection, dedicated FD progress, four outstanding 64-byte requests, two
 seconds of warmup and three five-second measurements. Override `warmup`,
-`duration` and `repeats` with `key=value` arguments. The runner pins each
-process to a separate core. Each uses one Tokio worker and drives its
-thread-local streams on a `LocalSet`. Connection setup and a preflight echo
+`duration` and `repeats` with `key=value` arguments. By default the runner
+pins each process to a separate core. Each uses one Tokio worker and drives
+its thread-local streams on a `LocalSet`. Connection setup and a preflight echo
 precede measurement. The server exits after the requested connections drain.
 Find JSON samples, logs, CSV and Markdown under `target/bench/local-rxe/`.
+
+Compare execution models at the same CPU budget, then measure shared scaling
+separately:
+
+```sh
+python3 libfabric-io-bench/local.py device=rxe0 threading=local,shared threads=1
+python3 libfabric-io-bench/local.py device=rxe0 threading=shared threads=1,2 connections=4
+```
+
+The binaries accept `--threading local|shared` and `--threads N`. Local
+uses one owner per process; shared schedules both drivers and echo tasks
+on the Tokio worker pool. The runner reserves disjoint sets of N physical
+cores for client and server. It groups results by worker count and threading
+model, comparing against native only at the same worker count. This measures
+the scheduler as well as the ownership model, not just locking overhead.
 
 For an optional native v3 comparison, supply a directory containing prebuilt
 `rdma-bench-client` and `rdma-bench-server` binaries:
@@ -100,7 +115,7 @@ For the server, select a result from `FabricInfo::for_listen`, call
 [message tests](libfabric-io/tests/messages.rs) exercise both sides on TCP
 and, when available, the local RXE verbs provider.
 
-Handles are thread-local. Each synchronous endpoint processes one message at a time
+Setup and synchronous handles are thread-local. Each synchronous endpoint processes one message at a time
 using a private buffer and registers it when required by the domain.
 `recv` returns the message length and changes the destination only on success.
 An accept timeout leaves the listener usable. A completion timeout or error
@@ -109,9 +124,29 @@ does not guarantee the peer has consumed the message.
 
 ## Async messages
 
-Connection setup is synchronous. Convert an established endpoint with
-`into_async(depth)`, then drive the returned completion driver concurrently
-with application I/O on the same thread. No worker thread is started. For
+Connection setup is synchronous. Choose the ownership model per connection;
+both are available in the same build, even without Tokio:
+
+| Conversion | Submission handle | Completion driver |
+|---|---|---|
+| `into_local(depth)` or `into_async(depth)` | `AsyncEndpoint<Local>` | Drive on the owner thread |
+| `into_shared(depth)` | `AsyncEndpoint<Shared>` (`Send + Sync`) | One movable `CompletionDriver<Shared>` |
+
+Local is the default type parameter. It uses `Rc` and `RefCell` for the
+operation registry. For a thread-per-core application, establish and drive
+independent local connections on each thread. Shared requires the actual
+domain to advertise `FI_THREAD_SAFE` (`endpoint.domain().supports_shared()`).
+Other domains return `Error::Unsupported` on conversion. Shared handles can
+post from multiple threads; one mutex per endpoint serializes registration,
+posting, completion dispatch and retirement. Each CQ still has one polling
+owner. Tickets and drivers can move between workers, and the wire protocol
+does not depend on either peer's choice.
+
+No worker thread is started by the library. With Tokio, use
+`tokio::task::spawn_local(driver.run())` on a `LocalSet` for local mode or
+`tokio::spawn(driver.run())` for shared mode. Retain the join handle, drop
+all submission handles and tickets when done, and check the driver result.
+Use `run_tokio()` instead for FD waits. For
 example, with the `tokio` feature and an endpoint from `connect_fd` or
 `accept_fd`:
 
@@ -150,8 +185,12 @@ Call `into_stream()` on each newly connected `FI_EP_MSG` endpoint. It
 requires ordered SENDs, support for 64 KiB messages and no published regions.
 It returns a `ByteStream` and a `StreamDriver` (also available under the
 original names `SendRecvStream` and `SendRecvDriver`). Drive them concurrently
-on the same thread. This driver handles both the byte protocol and native
-completion queues; do not create a separate completion driver.
+on the same thread. For a `ByteStream<Shared>` and `StreamDriver<Shared>`
+that can run on different workers, use `into_shared_stream()`,
+`into_shared_credit_ring()` or `into_shared_read_ring()` instead of the
+corresponding local constructor. The same transport requirements and
+shutdown rules apply. The stream driver handles both the byte protocol and
+native completion queues; do not create a separate completion driver.
 
 The stream implements `futures_io::AsyncRead` and `AsyncWrite`, including
 vectored writes. The `tokio` feature adds Tokio's I/O traits and FD waits.
@@ -289,6 +328,12 @@ Only the returned `FabricStream` can move between threads. Drive the
 `FabricDriver` on its owner thread with `run()` (busy) or `run_tokio()`
 (`connect_fd` / `accept_fd`). No adapter spawns a task or thread.
 
+Alternatively, `FabricStream::new_shared(endpoint, protocol)` returns the
+same tonic-facing type backed directly by a shared byte stream, plus a
+movable `StreamDriver<Shared>`. This path needs `FI_THREAD_SAFE`, avoids
+the duplex pipe and flushes through local transport completion. Both modes
+use the same connector, incoming channel and connection metadata.
+
 - **Client:** `let (connector, mut requests) = FabricConnector::channel();`
   Pass `connector` to tonic's `Endpoint::connect_with_connector` using a
   numeric IP and explicit port, e.g. `http://[::1]:50051`. Service
@@ -328,7 +373,7 @@ async fn serve_request(
 Connection setup is synchronous. Do not block a thread driving active
 connections in `accept` or `connect`. Keep each driver running through
 shutdown, check its result and bound waits with an application deadline.
-The adapter copies bytes through a bounded in-memory pipe (64 KiB per
+The local adapter copies bytes through a bounded in-memory pipe (64 KiB per
 direction). Flush means admission to this pipe, not native completion;
 shutdown waits for local FIN. Dropping the driver before peer FIN reports
 an aborted read rather than clean EOF.

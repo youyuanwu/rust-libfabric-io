@@ -119,6 +119,44 @@ async fn idle_async_target_progresses_remote_requests() -> Result<()> {
     idle_target(Listener::accept, CompletionDriver::run).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_retirement_returns_previously_published_storage() -> Result<()> {
+    let mut listener = listen()?;
+    let addr = listener.local_addr()?;
+    let client = std::thread::spawn(move || {
+        FabricInfo::for_connect_rma(addr)?
+            .into_iter()
+            .find(|info| info.provider_name() == c"tcp")
+            .unwrap()
+            .open()?
+            .connect(WAIT)?
+            .into_shared(1)
+    });
+    let mut target = listener.accept(WAIT)?;
+    let mut grant = target.export(vec![0; 4], RemoteAccess::Write)?;
+    let (target, progress) = target.into_shared(1)?;
+    let (peer, sender) = client.join().unwrap()?;
+    let target_driver = tokio::spawn(progress.run());
+    let sender_driver = tokio::spawn(sender.run());
+    let descriptor = grant.descriptor();
+    tokio::time::timeout(WAIT, async {
+        let write = tokio::spawn(async move {
+            peer.write_with_data(descriptor, 0, b"done".to_vec(), 42)
+                .await
+        });
+        assert_eq!(target.recv_write_data().await?, 42);
+        assert_eq!(write.await.unwrap()?, b"done");
+        sender_driver.await.unwrap()?;
+        drop(target);
+        target_driver.await.unwrap()
+    })
+    .await
+    .expect("shared write or retirement stalled")?;
+    assert_eq!(grant.try_reclaim()?, b"done");
+    assert!(matches!(grant.try_reclaim(), Err(Error::Closed)));
+    Ok(())
+}
+
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn idle_fd_target_progresses_remote_requests() -> Result<()> {

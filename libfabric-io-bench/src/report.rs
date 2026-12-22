@@ -1,4 +1,4 @@
-use crate::Options;
+use crate::{Execution, Options};
 use hdrhistogram::Histogram;
 use serde::Serialize;
 
@@ -18,6 +18,7 @@ pub struct BenchResult {
     pub transport: String,
     pub connections: usize,
     pub threads: usize,
+    pub threading: Execution,
     /// Requests kept outstanding per connection.
     pub in_flight: usize,
     pub duration_secs: u64,
@@ -73,6 +74,7 @@ impl BenchResult {
             transport: opts.transport.clone(),
             connections: opts.connections,
             threads: opts.threads,
+            threading: opts.threading,
             in_flight: opts.in_flight,
             duration_secs,
             payload_bytes: opts.payload,
@@ -128,6 +130,7 @@ impl BenchResult {
         println!("Transport:    {}", self.transport);
         println!("Connections:  {}", self.connections);
         println!("Threads:      {}", self.threads);
+        println!("Threading:    {:?}", self.threading);
         println!("In-flight:    {}", self.in_flight);
         println!("Duration:     {}s", self.duration_secs);
         println!("Payload:      {} bytes", self.payload_bytes);
