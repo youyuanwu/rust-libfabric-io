@@ -38,6 +38,42 @@ RxM sizes an internal verbs completion queue using this estimate; its default
 can exceed RXE's queue limit and cause `fi_enable` to fail with `FI_EINVAL`.
 Applications should set this according to their own process count.
 
+## Local RXE benchmarks
+
+[libfabric-io-bench](libfabric-io-bench/) builds `libfabric-bench-client` and
+`libfabric-bench-server` in this workspace. No `rdma-io` checkout is required.
+The Python 3 runner needs `rdma`, `ip`, `taskset`, two available physical cores
+and an active RXE link with a global IPv4 address. It does not configure devices.
+
+```sh
+python3 libfabric-io-bench/local.py --build device=rxe0 \
+  transport=send-recv,read-ring,credit-ring completion_mode=fd,busy-poll \
+  connections=1,4 in_flight=4 payload=64,8192
+```
+
+Omit `--build` to reuse release binaries. The default is one read-ring
+connection, dedicated FD progress, four outstanding 64-byte requests, two
+seconds of warmup and three five-second measurements. Override `warmup`,
+`duration` and `repeats` with `key=value` arguments. The runner pins each
+process to a separate core. Each uses one Tokio worker and drives its
+thread-local streams on a `LocalSet`. Connection setup and a preflight echo
+precede measurement. The server exits after the requested connections drain.
+Find JSON samples, logs, CSV and Markdown under `target/bench/local-rxe/`.
+
+For an optional native v3 comparison, supply a directory containing prebuilt
+`rdma-bench-client` and `rdma-bench-server` binaries:
+
+```sh
+python3 libfabric-io-bench/local.py --native-bin /path/to/target/release \
+  backend=native,libfabric transport=read-ring completion_mode=fd,busy-poll
+```
+
+Read-ring uses a 4096-byte WRITE limit and depth 43 on both backends.
+SEND/RECV buffering differs, as does credit-ring capacity (eight 64 KiB
+slots here versus a seven-record window with 4096-byte WRITEs on native).
+Compare end-to-end behavior, not isolated provider cost. RXE counters include
+all link traffic, including setup, warmup and other processes.
+
 ## Synchronous messages
 
 Select a provider from the `FI_EP_MSG` results for the requested address.
