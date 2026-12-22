@@ -186,8 +186,12 @@ impl Endpoint {
                 "fi_ep_bind(CQ)",
                 fi_ep_bind(ep, self.completions.fid(), u64::from(FI_TRANSMIT | FI_RECV)),
             )?;
-            check("fi_enable", fi_enable(ep))
+            check("fi_enable", fi_enable(ep))?;
         }
+        if self.domain.supports_atomics() {
+            crate::atomic::validate_endpoint(self)?;
+        }
+        Ok(())
     }
 
     pub fn domain(&self) -> &Domain {
@@ -299,7 +303,7 @@ impl Endpoint {
         self.retire()
     }
 
-    fn transfer(
+    pub(crate) fn transfer(
         &mut self,
         data: Vec<u8>,
         op: Operation,
@@ -372,6 +376,7 @@ impl Drop for Endpoint {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
+    Atomic(crate::atomic::Atomic),
     Send(Option<u64>),
     Recv,
     Read {
@@ -408,6 +413,9 @@ impl Operation {
 
     pub(crate) fn validate(self, domain: &Domain) -> Result<()> {
         match self {
+            Self::Atomic(_) if !domain.supports_atomics() => {
+                Err(Error::Unsupported("atomics not negotiated"))
+            }
             Self::Send(Some(data))
             | Self::Write {
                 data: Some(data), ..
@@ -418,6 +426,7 @@ impl Operation {
 
     pub(crate) fn flag(self) -> u32 {
         match self {
+            Self::Atomic(_) => FI_ATOMIC,
             Self::Send(_) => FI_SEND,
             Self::Recv => FI_RECV,
             Self::Read { .. } => FI_READ,
@@ -433,6 +442,11 @@ pub(crate) struct Buffer {
 
 impl Buffer {
     pub(crate) fn new(domain: &Domain, mut data: Vec<u8>, access: u32) -> Result<Self> {
+        let access = if access == FI_ATOMIC {
+            FI_READ | FI_WRITE
+        } else {
+            access
+        };
         let remote = access & (FI_REMOTE_READ | FI_REMOTE_WRITE) != 0;
         if (remote || matches!(access, FI_READ | FI_WRITE)) && !domain.supports_rma() {
             return Err(Error::Unsupported("RMA not negotiated"));
@@ -483,6 +497,7 @@ impl Buffer {
             .map_or(null_mut(), |mr| unsafe { fi_mr_desc(mr.ptr()) });
         unsafe {
             match op {
+                Operation::Atomic(atomic) => atomic.post(ep, &mut self.data, desc, context),
                 Operation::Send(None) => check(
                     "fi_send",
                     fi_send(ep, ptr, len, desc, FI_ADDR_UNSPEC, context) as i32,

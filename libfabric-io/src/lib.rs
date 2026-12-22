@@ -5,6 +5,7 @@
 //! Convert an established [`Endpoint`] using [`Endpoint::into_async`] and
 //! drive its [`CompletionDriver`] alongside the application.
 
+mod atomic;
 mod completion;
 mod endpoint;
 mod error;

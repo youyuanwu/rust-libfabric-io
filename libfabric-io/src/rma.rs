@@ -10,6 +10,8 @@ pub enum RemoteAccess {
     Read,
     Write,
     ReadWrite,
+    /// Dedicated native-endian u64 words for compare-and-swap and fetch-and-add.
+    Atomic,
 }
 
 impl RemoteAccess {
@@ -17,7 +19,7 @@ impl RemoteAccess {
         match self {
             Self::Read => FI_REMOTE_READ,
             Self::Write => FI_REMOTE_WRITE,
-            Self::ReadWrite => FI_REMOTE_READ | FI_REMOTE_WRITE,
+            Self::ReadWrite | Self::Atomic => FI_REMOTE_READ | FI_REMOTE_WRITE,
         }
     }
 }
@@ -38,6 +40,13 @@ impl RemoteRegion {
         }
         if key == FI_KEY_NOTAVAIL {
             return Err(Error::InvalidArgument("unavailable remote key"));
+        }
+        if access == RemoteAccess::Atomic
+            && (!address.is_multiple_of(8) || !capacity.is_multiple_of(8))
+        {
+            return Err(Error::InvalidArgument(
+                "atomic region must contain aligned 64-bit words",
+            ));
         }
         Ok(Self {
             address,
@@ -60,7 +69,7 @@ impl RemoteRegion {
         self.access
     }
 
-    /// Big-endian address, key and byte capacity, then read/write permission bits.
+    /// Big-endian address, key and byte capacity, then the access tag.
     pub fn to_bytes(self) -> [u8; 25] {
         let mut bytes = [0; 25];
         bytes[..8].copy_from_slice(&self.address.to_be_bytes());
@@ -70,6 +79,7 @@ impl RemoteRegion {
             RemoteAccess::Read => 1,
             RemoteAccess::Write => 2,
             RemoteAccess::ReadWrite => 3,
+            RemoteAccess::Atomic => 4,
         };
         bytes
     }
@@ -79,6 +89,7 @@ impl RemoteRegion {
             1 => RemoteAccess::Read,
             2 => RemoteAccess::Write,
             3 => RemoteAccess::ReadWrite,
+            4 => RemoteAccess::Atomic,
             _ => return Err(Error::InvalidArgument("invalid remote permissions")),
         };
         let capacity = u64::from_be_bytes(bytes[16..24].try_into().unwrap());
@@ -98,7 +109,10 @@ impl RemoteRegion {
         len: usize,
         access: RemoteAccess,
     ) -> Result<u64> {
-        if self.access != RemoteAccess::ReadWrite && self.access != access {
+        let permitted = self.access == access
+            || (self.access == RemoteAccess::ReadWrite
+                && matches!(access, RemoteAccess::Read | RemoteAccess::Write));
+        if !permitted {
             return Err(Error::InvalidArgument("remote access not permitted"));
         }
         if len == 0 || offset > self.capacity || len > self.capacity - offset {
@@ -171,6 +185,16 @@ impl Endpoint {
         }
         if data.is_empty() {
             return Err(Error::InvalidArgument("empty export"));
+        }
+        if access == RemoteAccess::Atomic {
+            if !self.domain().supports_atomics() {
+                return Err(Error::Unsupported("atomics not negotiated"));
+            }
+            if !data.as_ptr().addr().is_multiple_of(8) || !data.len().is_multiple_of(8) {
+                return Err(Error::InvalidArgument(
+                    "atomic storage must contain aligned 64-bit words",
+                ));
+            }
         }
         let address = if self.domain().virtual_addresses() {
             data.as_ptr().addr() as u64

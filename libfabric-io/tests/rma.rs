@@ -69,6 +69,10 @@ async fn exchange(mut listener: Listener, provider: &'static CStr) -> Result<()>
 
     let mut ep = listener.accept(WAIT)?;
     assert!(ep.domain().supports_rma());
+    assert!(matches!(
+        ep.export(vec![0; 8], RemoteAccess::Atomic),
+        Err(Error::Unsupported(_))
+    ));
     let mut descriptors = [0; 50];
     assert_eq!(ep.recv(&mut descriptors, WAIT)?, descriptors.len());
     let first = RemoteRegion::from_bytes(descriptors[..25].try_into().unwrap())?;
@@ -166,12 +170,14 @@ async fn idle_target<F: Future<Output = Result<()>>>(
 
 #[test]
 fn reject_invalid_descriptors() {
+    assert!(RemoteRegion::new(1, 1, 8, RemoteAccess::Atomic).is_err());
+    assert!(RemoteRegion::new(0, 1, 9, RemoteAccess::Atomic).is_err());
     assert!(RemoteRegion::new(u64::MAX, 1, 1, RemoteAccess::Read).is_err());
     assert!(RemoteRegion::new(0, 1, 0, RemoteAccess::Write).is_err());
     let mut bytes = RemoteRegion::new(0, 1, 16, RemoteAccess::ReadWrite)
         .unwrap()
         .to_bytes();
-    bytes[24] = 4;
+    bytes[24] = 5;
     assert!(RemoteRegion::from_bytes(bytes).is_err());
 }
 

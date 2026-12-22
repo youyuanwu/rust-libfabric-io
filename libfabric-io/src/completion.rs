@@ -42,10 +42,10 @@ impl<T> Future for Submitted<T> {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum TrySubmitError {
-    /// No operation was posted. Retry with this allocation after progress.
+pub enum TrySubmitError<B = Vec<u8>> {
+    /// No operation was posted. Returns the supplied buffer, or `()` for atomics.
     #[error("submission would block")]
-    WouldBlock(Vec<u8>),
+    WouldBlock(B),
     #[error(transparent)]
     Failed(#[from] Error),
 }
@@ -87,7 +87,7 @@ impl Endpoint {
         self.max_depth
     }
 
-    /// Use independent transmit (SEND, READ, WRITE) and receive budgets.
+    /// Use independent transmit (SEND, READ, WRITE, atomics) and receive budgets.
     pub fn into_async(mut self, depth: usize) -> Result<(AsyncEndpoint, CompletionDriver)> {
         self.ep()?;
         if depth == 0 || depth > self.max_depth {
@@ -265,7 +265,7 @@ impl AsyncEndpoint {
         self.submit(src, op, |done| done.buffer).await
     }
 
-    async fn submit<T>(
+    pub(crate) async fn submit<T>(
         &self,
         mut data: Vec<u8>,
         op: Operation,
@@ -283,7 +283,7 @@ impl AsyncEndpoint {
         }
     }
 
-    fn post<T>(
+    pub(crate) fn post<T>(
         &self,
         data: Vec<u8>,
         op: Operation,

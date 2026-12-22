@@ -2,7 +2,7 @@
 
 An independent Rust workspace for [libfabric](https://github.com/ofiwg/libfabric)
 (OpenFabrics Interfaces). [libfabric-io](libfabric-io/) provides safe synchronous
-and completion-based async message and RMA operations over
+and completion-based async messaging, RMA and 64-bit atomics over
 [libfabric-io-sys](libfabric-io-sys/), the raw C API.
 
 ## Build and test
@@ -90,7 +90,7 @@ async fn exchange(endpoint: Endpoint) -> Result<Vec<u8>> {
   operations are pending. `driver.run_tokio()` uses `fi_trywait` and the
   provider's event and completion FDs. Use an I/O-enabled Tokio runtime;
   the example also needs Tokio's `macros` feature.
-- `depth` is a separate budget for transmits (SEND, READ, WRITE) and receives, up to
+- `depth` is a separate budget for transmits (SEND, READ, WRITE, atomics) and receives, up to
   `endpoint.max_async_depth()`. `send` and `recv` wait for admission and
   completion. `try_send` and `try_recv` post immediately and return a
   `Submitted` ticket or `TrySubmitError::WouldBlock` with the unposted buffer.
@@ -111,7 +111,8 @@ queries do not enable remote access.
    nonempty `Vec<u8>`. Use `Read` or `Write` to grant only one permission.
 2. Send `grant.descriptor().to_bytes()` to the peer through the application
    protocol. The 25 bytes contain a big-endian address, key and byte length
-   (eight bytes each), then a permission byte (read = 1, write = 2).
+   (eight bytes each), then an access tag (read = 1, write = 2, read/write = 3,
+   atomic = 4).
    Protect the descriptor like a capability; it is not authenticated.
 3. The initiator calls `RemoteRegion::from_bytes` and supplies a byte offset
    to `read` or `write`. Both check the advertised bounds and permissions.
@@ -160,6 +161,48 @@ are rejected before posting. Zero is distinct from missing data.
 
 The tested TCP provider supports eight data bytes and RXE supports four.
 Notifications do not revoke remote access or permit early reclamation.
+
+## Remote atomics
+
+Use `FabricInfo::for_listen_atomic` and `FabricInfo::for_connect_atomic` on
+the two peers, or `local_ipv4_atomic()` for local discovery. These queries
+require messaging, RMA and `FI_ATOMIC`. Endpoint setup checks native support
+for both `FI_UINT64` operations. There is no read/modify/write emulation.
+
+The target exports one or more aligned, native-endian `u64` words with
+`RemoteAccess::Atomic`, for example
+`ep.export(10u64.to_ne_bytes().to_vec(), RemoteAccess::Atomic)?`.
+Exchange the descriptor as for RMA. Offsets are **bytes**, must be multiples
+of eight, and must leave room for a full word.
+
+```rust
+use libfabric_io::{AsyncEndpoint, RemoteRegion, Result};
+
+async fn update(ep: &AsyncEndpoint, remote: RemoteRegion) -> Result<()> {
+    let old = ep.compare_and_swap(remote, 0, 10, 42).await?;
+    if old == 10 {
+        let before_add = ep.fetch_and_add(remote, 0, 1).await?;
+        println!("Value before increment: {before_add}");
+    }
+    Ok(())
+}
+```
+
+Both operations return the previous value, including on a failed comparison.
+Addition wraps modulo 2^64. Synchronous methods take a final timeout.
+`try_compare_and_swap` and `try_fetch_and_add` return `Submitted<u64>` or
+`TrySubmitError::WouldBlock(())` when full. The Rust API keeps atomic and
+ordinary RMA grants distinct. The underlying MR needs remote read and write
+access; the access tag is not a hardware-enforced atomic-only permission.
+
+The `sockets` provider supports these operations on Ubuntu's libfabric 1.17;
+the `tcp` provider does not. Verbs RC requires libfabric **2.2 or newer**:
+[older versions](https://github.com/ofiwg/libfabric/blob/v2.1.0/prov/verbs/src/verbs_ep.c)
+use the operand addresses as values even when capability checks succeed.
+Discovery excludes that transport on affected runtimes. The
+[2.2 implementation](https://github.com/ofiwg/libfabric/blob/v2.2.0/prov/verbs/src/verbs_ep.c)
+reads the operand values. See the [atomic tests](libfabric-io/tests/atomic.rs)
+for sockets and RXE exchanges.
 
 ## Bindings
 

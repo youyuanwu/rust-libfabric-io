@@ -10,6 +10,7 @@ use std::ptr::{NonNull, null, null_mut};
 use std::rc::Rc;
 
 const RMA_CAPS: u64 = (FI_RMA | FI_READ | FI_WRITE | FI_REMOTE_READ | FI_REMOTE_WRITE) as u64;
+const ATOMIC_CAPS: u64 = RMA_CAPS | FI_ATOMIC as u64;
 const MR_MODES: u32 = FI_MR_LOCAL | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED | FI_MR_PROV_KEY;
 
 pub(crate) struct Fid<T>(NonNull<T>);
@@ -59,39 +60,52 @@ impl Drop for Info {
 pub struct FabricInfo {
     pub(crate) raw: Info,
     pub(crate) source: bool,
-    rma: bool,
+    extra_caps: u64,
 }
 
 impl FabricInfo {
     /// Enumerate local IPv4 interfaces without requesting a specific bind address.
     pub fn local_ipv4() -> Result<Vec<Self>> {
-        Self::discover(None, true, false)
+        Self::discover(None, true, 0)
     }
 
     pub fn for_listen(addr: SocketAddr) -> Result<Vec<Self>> {
-        Self::discover(Some(addr), true, false)
+        Self::discover(Some(addr), true, 0)
     }
 
     pub fn for_connect(addr: SocketAddr) -> Result<Vec<Self>> {
-        Self::discover(Some(addr), false, false)
+        Self::discover(Some(addr), false, 0)
     }
 
     /// Enumerate local message providers with bidirectional RMA.
     pub fn local_ipv4_rma() -> Result<Vec<Self>> {
-        Self::discover(None, true, true)
+        Self::discover(None, true, RMA_CAPS)
     }
 
     /// Require both message and RMA operations on the listener.
     pub fn for_listen_rma(addr: SocketAddr) -> Result<Vec<Self>> {
-        Self::discover(Some(addr), true, true)
+        Self::discover(Some(addr), true, RMA_CAPS)
     }
 
     /// Require both message and RMA operations on the connecting endpoint.
     pub fn for_connect_rma(addr: SocketAddr) -> Result<Vec<Self>> {
-        Self::discover(Some(addr), false, true)
+        Self::discover(Some(addr), false, RMA_CAPS)
     }
 
-    fn discover(addr: Option<SocketAddr>, source: bool, rma: bool) -> Result<Vec<Self>> {
+    /// Enumerate local message providers with RMA and native atomics.
+    pub fn local_ipv4_atomic() -> Result<Vec<Self>> {
+        Self::discover(None, true, ATOMIC_CAPS)
+    }
+
+    pub fn for_listen_atomic(addr: SocketAddr) -> Result<Vec<Self>> {
+        Self::discover(Some(addr), true, ATOMIC_CAPS)
+    }
+
+    pub fn for_connect_atomic(addr: SocketAddr) -> Result<Vec<Self>> {
+        Self::discover(Some(addr), false, ATOMIC_CAPS)
+    }
+
+    fn discover(addr: Option<SocketAddr>, source: bool, extra_caps: u64) -> Result<Vec<Self>> {
         let mut ep_attr = fi_ep_attr {
             type_: FI_EP_MSG,
             ..Default::default()
@@ -100,8 +114,9 @@ impl FabricInfo {
             mr_mode: MR_MODES as i32,
             ..Default::default()
         };
+        let mut tx_attr = fi_tx_attr::default();
         let mut hints = fi_info {
-            caps: u64::from(FI_MSG | FI_SEND | FI_RECV) | if rma { RMA_CAPS } else { 0 },
+            caps: u64::from(FI_MSG | FI_SEND | FI_RECV) | extra_caps,
             mode: FI_RX_CQ_DATA,
             addr_format: if matches!(addr, Some(SocketAddr::V6(_))) {
                 FI_SOCKADDR_IN6
@@ -112,6 +127,10 @@ impl FabricInfo {
             domain_attr: &raw mut domain_attr,
             ..Default::default()
         };
+        // Omitted TX hints can retain FI_INJECT, which excludes fetch and compare.
+        if extra_caps == ATOMIC_CAPS {
+            hints.tx_attr = &raw mut tx_attr;
+        }
         let address = addr.map(SockAddr::from);
         if let Some(address) = &address {
             let ptr = address.as_ptr().cast_mut().cast();
@@ -155,10 +174,21 @@ impl FabricInfo {
             } {
                 return Err(Error::Unexpected("missing provider or domain name"));
             }
-            if rma && info.caps & RMA_CAPS != RMA_CAPS {
+            if info.caps & extra_caps != extra_caps {
                 continue;
             }
-            let selection = Self { raw, source, rma };
+            if extra_caps == ATOMIC_CAPS {
+                let attr = unsafe { info.ep_attr.as_ref() }
+                    .ok_or(Error::Unexpected("missing endpoint attributes"))?;
+                if !crate::atomic::supported_protocol(attr.protocol) {
+                    continue;
+                }
+            }
+            let selection = Self {
+                raw,
+                source,
+                extra_caps,
+            };
             // Some providers substitute a device address for a loopback request.
             if let Some(requested) = addr
                 && selection.address()? != requested
@@ -241,8 +271,12 @@ impl Fabric {
             if mode & !(FI_RX_CQ_DATA | FI_LOCAL_MR) != 0 || mr_mode & FI_MR_ENDPOINT != 0 {
                 return Err(Error::Unsupported("endpoint mode or endpoint-bound memory"));
             }
-            if self.info.rma && ((*ptr).caps & RMA_CAPS != RMA_CAPS || mr_mode & !MR_MODES != 0) {
-                return Err(Error::Unsupported("RMA capabilities or registration mode"));
+            let requested = self.info.extra_caps;
+            if requested != 0 && ((*ptr).caps & requested != requested || mr_mode & !MR_MODES != 0)
+            {
+                return Err(Error::Unsupported(
+                    "requested capabilities or registration mode",
+                ));
             }
             let raw = Fid::open("fi_domain", |out| {
                 fi_domain(self.raw.ptr(), ptr, out, null_mut())
@@ -252,7 +286,7 @@ impl Fabric {
                 local_mr: mr_mode & FI_MR_LOCAL != 0 || mode & FI_LOCAL_MR != 0,
                 cq_data_size,
                 rx_cq_data: mode & FI_RX_CQ_DATA != 0,
-                rma: self.info.rma,
+                extra_caps: requested,
                 mr_mode,
                 next_key: Cell::new(1),
                 _fabric: Rc::clone(&self.raw),
@@ -267,7 +301,7 @@ pub struct Domain {
     local_mr: bool,
     cq_data_size: usize,
     rx_cq_data: bool,
-    rma: bool,
+    extra_caps: u64,
     mr_mode: u32,
     next_key: Cell<u64>,
     _fabric: Rc<Fid<fid_fabric>>,
@@ -284,7 +318,12 @@ impl Domain {
     }
 
     pub fn supports_rma(&self) -> bool {
-        self.rma
+        self.extra_caps & u64::from(FI_RMA) != 0
+    }
+
+    /// Whether `FI_ATOMIC` was negotiated. Each endpoint also checks CAS and FAA.
+    pub fn supports_atomics(&self) -> bool {
+        self.extra_caps & u64::from(FI_ATOMIC) != 0
     }
 
     /// Number of host-order bytes available for remote CQ data, or zero if unsupported.
