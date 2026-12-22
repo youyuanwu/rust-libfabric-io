@@ -1,4 +1,4 @@
-//! Ordered bytes over plain SEND/RECV messages.
+//! Ordered bytes over SEND/RECV messages or a credit-controlled RMA ring.
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +14,8 @@ use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
+mod credit;
+
 pub(crate) const FRAME_SIZE: usize = 64 * 1024;
 const READ_AHEAD: usize = 8;
 const DRAINED: u8 = 2;
@@ -24,11 +26,17 @@ pub(crate) enum Role {
     Acceptor,
 }
 
+enum Frame {
+    Message(Received),
+    Slot { offset: usize, len: usize },
+}
+
 #[derive(Default)]
 struct State {
-    readable: VecDeque<Received>,
+    readable: VecDeque<Frame>,
     spare: Vec<Vec<u8>>,
     offset: usize,
+    consumed: u32,
     // Empty means writable, nonempty means queued, None means posted.
     output: Option<Vec<u8>>,
     sealed: bool,
@@ -41,6 +49,7 @@ struct State {
 #[derive(Default)]
 struct Shared {
     state: RefCell<State>,
+    ring: Option<credit::Ring>,
     reader: AtomicWaker,
     writer: AtomicWaker,
     progress: AtomicWaker,
@@ -55,13 +64,13 @@ impl Shared {
     }
 }
 
-/// A thread-local, full-duplex byte stream. Drive its [`SendRecvDriver`] concurrently.
+/// A thread-local, full-duplex byte stream. Drive its [`StreamDriver`] concurrently.
 /// Dropping the stream seals writes and discards unread bytes; it does not abort.
-pub struct SendRecvStream(Rc<Shared>);
+pub struct ByteStream(Rc<Shared>);
 
 /// Owns protocol progress and completion polling, including after the stream is dropped.
 #[must_use = "drive run() or run_tokio() alongside stream I/O"]
-pub struct SendRecvDriver {
+pub struct StreamDriver {
     protocol: Protocol,
     completions: CompletionDriver,
 }
@@ -76,7 +85,17 @@ struct Protocol {
 impl Endpoint {
     /// Dedicate an ordered, connected message endpoint to byte I/O.
     /// Both peers must use this protocol from the start of the connection.
-    pub fn into_stream(self) -> Result<(SendRecvStream, SendRecvDriver)> {
+    pub fn into_stream(self) -> Result<(ByteStream, StreamDriver)> {
+        self.stream(false)
+    }
+
+    /// Dedicate a connected RMA endpoint to a credit-controlled byte ring.
+    /// Both peers must select this transport and drive setup concurrently.
+    pub fn into_credit_ring(self) -> Result<(ByteStream, StreamDriver)> {
+        self.stream(true)
+    }
+
+    fn stream(mut self, credit_ring: bool) -> Result<(ByteStream, StreamDriver)> {
         let role = self.stream_role.ok_or(Error::Unsupported(
             "streams require an ordered FI_EP_MSG endpoint with 64 KiB messages",
         ))?;
@@ -85,8 +104,15 @@ impl Endpoint {
                 "stream endpoint has published regions",
             ));
         }
-        let (endpoint, completions) = self.into_async(1)?;
-        let shared = Rc::new(Shared::default());
+        let ring = credit_ring
+            .then(|| credit::Ring::new(&mut self))
+            .transpose()?;
+        let depth = if credit_ring { credit::DEPTH } else { 1 };
+        let (endpoint, completions) = self.into_async(depth)?;
+        let shared = Rc::new(Shared {
+            ring,
+            ..Shared::default()
+        });
         shared.state.borrow_mut().output = Some(Vec::with_capacity(FRAME_SIZE));
         let protocol = Protocol {
             shared: shared.clone(),
@@ -95,8 +121,8 @@ impl Endpoint {
             finished: false,
         };
         Ok((
-            SendRecvStream(shared),
-            SendRecvDriver {
+            ByteStream(shared),
+            StreamDriver {
                 protocol,
                 completions,
             },
@@ -104,7 +130,7 @@ impl Endpoint {
     }
 }
 
-impl SendRecvDriver {
+impl StreamDriver {
     /// Run with runtime-independent busy polling.
     pub async fn run(self) -> Result<()> {
         self.protocol.drive(self.completions.run()).await
@@ -144,6 +170,9 @@ impl Protocol {
     }
 
     async fn exchange(&self) -> Result<()> {
+        if let Some(ring) = &self.shared.ring {
+            return ring.exchange(self).await;
+        }
         try_join(self.receive(), self.send()).await?;
         // FIN is an empty SEND. Only after both FINs is the one-byte marker control data.
         match self.role {
@@ -188,7 +217,7 @@ impl Protocol {
                 } else if state.released {
                     state.spare.push(received.buffer);
                 } else {
-                    state.readable.push_back(received);
+                    state.readable.push_back(Frame::Message(received));
                 }
             }
             self.shared.reader.wake();
@@ -198,25 +227,33 @@ impl Protocol {
         }
     }
 
+    async fn next_output(&self) -> Vec<u8> {
+        poll_fn(|_| {
+            let mut state = self.shared.state.borrow_mut();
+            if !state.sealed && state.output.as_ref().is_some_and(Vec::is_empty) {
+                return Poll::Pending;
+            }
+            Poll::Ready(state.output.take().expect("no concurrent stream send"))
+        })
+        .await
+    }
+
+    fn sent(&self, mut buffer: Vec<u8>, fin: bool) {
+        buffer.clear();
+        {
+            let mut state = self.shared.state.borrow_mut();
+            state.output = Some(buffer);
+            state.fin_sent = fin;
+        }
+        self.shared.writer.wake();
+    }
+
     async fn send(&self) -> Result<()> {
         loop {
-            let buffer = poll_fn(|_| {
-                let mut state = self.shared.state.borrow_mut();
-                if !state.sealed && state.output.as_ref().is_some_and(Vec::is_empty) {
-                    return Poll::Pending;
-                }
-                Poll::Ready(state.output.take().expect("no concurrent stream send"))
-            })
-            .await;
+            let buffer = self.next_output().await;
             let fin = buffer.is_empty();
-            let mut buffer = self.endpoint.send(buffer).await?;
-            buffer.clear();
-            {
-                let mut state = self.shared.state.borrow_mut();
-                state.output = Some(buffer);
-                state.fin_sent = fin;
-            }
-            self.shared.writer.wake();
+            let buffer = self.endpoint.send(buffer).await?;
+            self.sent(buffer, fin);
             if fin {
                 return Ok(());
             }
@@ -232,17 +269,17 @@ impl Drop for Protocol {
     }
 }
 
-impl SendRecvStream {
+impl ByteStream {
     /// Stop both directions without waiting for FIN. The driver performs teardown.
     pub fn abort(&self) {
         self.0.fail(io::ErrorKind::ConnectionAborted);
     }
 
-    fn poll_bytes(
+    fn poll_bytes<'a>(
         &self,
         cx: &mut Context<'_>,
         capacity: usize,
-        copy: impl FnOnce(&[u8]),
+        destination: impl FnOnce(usize) -> &'a mut [u8],
     ) -> Poll<io::Result<usize>> {
         if capacity == 0 {
             return Poll::Ready(Ok(0));
@@ -258,13 +295,29 @@ impl SendRecvStream {
                 Poll::Pending
             };
         };
-        let len = msg.len;
+        let len = match msg {
+            Frame::Message(msg) => msg.len,
+            Frame::Slot { len, .. } => *len,
+        };
         let n = capacity.min(len - state.offset);
-        copy(&msg.buffer[state.offset..state.offset + n]);
+        let dst = destination(n);
+        match msg {
+            Frame::Message(msg) => dst.copy_from_slice(&msg.buffer[state.offset..state.offset + n]),
+            Frame::Slot { offset, .. } => {
+                let ring = self.0.ring.as_ref().expect("slot belongs to a ring");
+                if let Err(error) = ring.memory.copy_into(offset + state.offset, dst) {
+                    drop(state);
+                    self.0.fail(error.kind());
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
         state.offset += n;
         if state.offset == len {
-            let msg = state.readable.pop_front().unwrap();
-            state.spare.push(msg.buffer);
+            match state.readable.pop_front().unwrap() {
+                Frame::Message(msg) => state.spare.push(msg.buffer),
+                Frame::Slot { .. } => state.consumed = state.consumed.wrapping_add(1),
+            }
             state.offset = 0;
             drop(state);
             self.0.progress.wake();
@@ -317,29 +370,30 @@ impl SendRecvStream {
     }
 }
 
-impl Drop for SendRecvStream {
+impl Drop for ByteStream {
     fn drop(&mut self) {
         {
             let mut state = self.0.state.borrow_mut();
             state.released = true;
             state.sealed = true;
+            state.consumed = state.consumed.wrapping_add(state.readable.len() as u32);
             state.readable.clear();
         }
         self.0.progress.wake();
     }
 }
 
-impl AsyncRead for SendRecvStream {
+impl AsyncRead for ByteStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll_bytes(cx, buf.len(), |src| buf[..src.len()].copy_from_slice(src))
+        self.poll_bytes(cx, buf.len(), |n| &mut buf[..n])
     }
 }
 
-impl AsyncWrite for SendRecvStream {
+impl AsyncWrite for ByteStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -366,19 +420,19 @@ impl AsyncWrite for SendRecvStream {
 }
 
 #[cfg(feature = "tokio")]
-impl tokio::io::AsyncRead for SendRecvStream {
+impl tokio::io::AsyncRead for ByteStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.poll_bytes(cx, buf.remaining(), |src| buf.put_slice(src))
-            .map_ok(|_| ())
+        self.poll_bytes(cx, buf.remaining(), |n| buf.initialize_unfilled_to(n))
+            .map_ok(|n| buf.advance(n))
     }
 }
 
 #[cfg(feature = "tokio")]
-impl tokio::io::AsyncWrite for SendRecvStream {
+impl tokio::io::AsyncWrite for ByteStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

@@ -371,13 +371,22 @@ impl AsyncEndpoint {
 
     pub(crate) async fn submit<T>(
         &self,
-        mut data: Vec<u8>,
+        data: Vec<u8>,
         op: Operation,
         output: fn(Received) -> T,
     ) -> Result<T> {
+        self.admit(data, op, output).await?.await
+    }
+
+    pub(crate) async fn admit<T>(
+        &self,
+        mut data: Vec<u8>,
+        op: Operation,
+        output: fn(Received) -> T,
+    ) -> Result<Submitted<T>> {
         loop {
             match self.post(data, op, output) {
-                Ok(ticket) => return ticket.await,
+                Ok(ticket) => return Ok(ticket),
                 Err(TrySubmitError::Failed(error)) => return Err(error),
                 Err(TrySubmitError::WouldBlock(buffer)) => {
                     data = buffer;
@@ -534,7 +543,10 @@ impl CompletionDriver {
                     {
                         // A peer can close immediately after the final transfer. Do not
                         // turn tickets already completed in this sweep into a driver error.
-                        Err(Error::Closed) if state.pending.is_empty() => {
+                        Err(Error::Closed)
+                            if state.pending.is_empty()
+                                || (self.0.watch_disconnect.get() && state.transmits == 0) =>
+                        {
                             drop(guard);
                             return Poll::Ready(self.0.close());
                         }

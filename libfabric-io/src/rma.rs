@@ -2,6 +2,7 @@ use crate::endpoint::Buffer;
 use crate::{Endpoint, Error, Result};
 use libfabric_io_sys::*;
 use std::cell::Cell;
+use std::io;
 use std::rc::Rc;
 
 /// Permissions granted to the other endpoint.
@@ -149,6 +150,86 @@ impl ExportedRegion {
             Reclaim::Ready(bytes) => Ok(bytes),
             Reclaim::Closed => Err(Error::Closed),
         }
+    }
+}
+
+/// Copy-only receipt. The endpoint holds the Vec until successful retirement
+/// transfers it to this receipt. Neither owner can reallocate or reclaim it
+/// during a copy, and failed retirement retains the allocation indefinitely.
+pub(crate) struct RingMemory {
+    grant: ExportedRegion,
+    base: *const u8,
+    protocol: u32,
+}
+
+impl RingMemory {
+    pub(crate) fn publish(ep: &mut Endpoint, size: usize) -> Result<Self> {
+        if !cfg!(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
+            return Err(Error::Unsupported("live RMA ring storage on this platform"));
+        }
+        let mut bytes = vec![0; size];
+        let base = bytes.as_mut_ptr();
+        let grant = ep.export(bytes, RemoteAccess::Write)?;
+        Ok(Self {
+            grant,
+            base,
+            protocol: ep.protocol,
+        })
+    }
+
+    pub(crate) fn descriptor(&self) -> RemoteRegion {
+        self.grant.descriptor()
+    }
+
+    pub(crate) fn copy_into(&self, offset: usize, dst: &mut [u8]) -> io::Result<()> {
+        let capacity = self.descriptor().capacity();
+        if offset > capacity || dst.len() > capacity - offset {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: the private receipt pins initialized storage, disjoint from
+        // dst. No reference to the externally writable bytes is ever formed.
+        let mut src = unsafe { self.base.add(offset) };
+        #[cfg(target_os = "linux")]
+        if self.protocol == FI_PROTO_SOCK_TCP {
+            // A software provider may write on a progress thread. Volatile
+            // loads cannot synchronize with it. Ask Linux to copy instead.
+            let local = libc::iovec {
+                iov_base: dst.as_mut_ptr().cast(),
+                iov_len: dst.len(),
+            };
+            let remote = libc::iovec {
+                iov_base: src.cast_mut().cast(),
+                iov_len: dst.len(),
+            };
+            let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if n as usize != dst.len() {
+                return Err(io::Error::other("short ring memory copy"));
+            }
+            return Ok(());
+        }
+        if self.protocol != FI_PROTO_RDMA_CM_IB_RC {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        // RC assumes coherent device/kernel writes. The checked loads have
+        // byte alignment and may observe torn bytes, never an invalid value.
+        let (blocks, tail) = dst.as_chunks_mut::<16>();
+        unsafe {
+            for block in blocks {
+                *block = src.cast::<[u8; 16]>().read_volatile();
+                src = src.add(16);
+            }
+            for byte in tail {
+                *byte = src.read_volatile();
+                src = src.add(1);
+            }
+        }
+        Ok(())
     }
 }
 

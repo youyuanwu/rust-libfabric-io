@@ -110,7 +110,8 @@ async fn exchange(endpoint: Endpoint) -> Result<Vec<u8>> {
 
 Call `into_stream()` on each newly connected `FI_EP_MSG` endpoint. It
 requires ordered SENDs, support for 64 KiB messages and no published regions.
-It returns a `SendRecvStream` and a `SendRecvDriver`. Drive them concurrently
+It returns a `ByteStream` and a `StreamDriver` (also available under the
+original names `SendRecvStream` and `SendRecvDriver`). Drive them concurrently
 on the same thread. This driver handles both the byte protocol and native
 completion queues; do not create a separate completion driver.
 
@@ -159,6 +160,46 @@ requests in both directions to avoid exhausting the receive windows.
   A disconnect without FIN is an error, not EOF.
 
 See the [stream tests](libfabric-io/tests/stream.rs) for TCP and RXE examples.
+
+## Credit-controlled RMA byte streams
+
+Use `FabricInfo::for_listen_rma` and `FabricInfo::for_connect_rma`, then
+replace `endpoint.into_stream()?` in the example above with
+`endpoint.into_credit_ring()?` **on both peers**. The same stream traits,
+driver modes, half-close and release semantics apply. Drive setup and I/O
+concurrently with a caller-owned timeout. There is no protocol fallback.
+
+Each endpoint publishes eight 64 KiB slots and one control byte. A nonempty
+write uses one slot, even for a short prefix. The driver waits for local
+completion before reusing the send buffer, but can fill all eight remote
+slots without a credit round trip. Partial reads retain the slot. Consuming
+or discarding the last byte returns credit; local WRITE completion does not.
+Keep reads progressing during large full-duplex writes.
+
+The `LFC1` wire protocol is specific to this library, not compatible with
+verbs `rdma-io` rings:
+
+- Each peer sends `LFC1` followed by a 25-byte write-only region descriptor.
+  Subsequent events all use ordered `fi_writedata`, including controls.
+  TCP delivers unsolicited events; `FI_RX_CQ_DATA` endpoints prepost and
+  replenish notification receives before spending or returning credit.
+- CQ data `1..=65536` gives the payload length in the next cyclic slot.
+  Controls write one ignored byte outside the slots: bit 31 marks a
+  cumulative credit count modulo 2^31, zero is FIN, and 65537 is DRAINED.
+  After both FINs and outstanding credit sends complete, the connector
+  sends DRAINED, the acceptor replies with DRAINED, and the connector
+  disconnects. Unread slots remain available after successful retirement.
+
+Requires Linux x86-64 or AArch64, ordered connected RMA, strict receive
+completion ordering, at least four bytes of CQ data and queue depth 19.
+The library holds its own heap allocation through each checked copy into
+the caller's buffer. TCP uses Linux `process_vm_readv` on the **current
+process** because a provider thread may be writing concurrently. Restricting
+that syscall can cause reads to fail. RDMA CM InfiniBand RC assumes coherent
+device or kernel writes and uses volatile loads. Neither path borrows the
+published payload or guarantees a snapshot if the peer overwrites it.
+The [registration retirement assumptions](#remote-memory-access) still
+apply. Tested on loopback TCP and software RXE, not physical adapters.
 
 ## Tagged messages
 

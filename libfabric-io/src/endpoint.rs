@@ -162,6 +162,7 @@ pub struct Endpoint {
     pub(crate) max_depth: usize,
     pub(crate) protocol: u32,
     pub(crate) stream_role: Option<Role>,
+    pub(crate) ordered_writes: bool,
     pub(crate) exports: Vec<Export>,
     pub(crate) writes: WriteQueue,
     domain: Domain,
@@ -175,7 +176,7 @@ impl Endpoint {
         } else {
             Binding::Connected(Fid::events(fabric, wait)?)
         };
-        let (max_depth, protocol, stream_role) = unsafe {
+        let (max_depth, protocol, stream_role, ordered_writes) = unsafe {
             let info = info.0.as_ref();
             let attr = info
                 .ep_attr
@@ -201,8 +202,17 @@ impl Endpoint {
             } else {
                 None
             };
+            let order = u64::from(FI_ORDER_WAW | FI_ORDER_WAS);
+            let ordered_writes = tx.msg_order & rx.msg_order & order == order
+                && attr.max_order_waw_size >= FRAME_SIZE
+                && rx.comp_order & u64::from(FI_ORDER_STRICT) == u64::from(FI_ORDER_STRICT);
             // Bound the shared CQ reservation to 128 sends plus 128 receives.
-            (tx.size.min(rx.size).min(128), attr.protocol, stream_role)
+            (
+                tx.size.min(rx.size).min(128),
+                attr.protocol,
+                stream_role,
+                ordered_writes,
+            )
         };
         let completions = Fid::completions(&domain, 2 * max_depth, wait)?;
         let ep = unsafe {
@@ -218,6 +228,7 @@ impl Endpoint {
             max_depth,
             protocol,
             stream_role,
+            ordered_writes,
             exports: Vec::new(),
             writes: WriteQueue::default(),
             domain,

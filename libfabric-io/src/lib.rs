@@ -5,8 +5,8 @@
 //! endpoint. Handles are thread-local.
 //! Convert an [`Endpoint`] using [`Endpoint::into_async`] and
 //! drive its [`CompletionDriver`] alongside the application.
-//! For ordered byte I/O, use [`Endpoint::into_stream`] and drive the returned
-//! [`SendRecvDriver`] instead.
+//! For ordered byte I/O, use [`Endpoint::into_stream`] or
+//! [`Endpoint::into_credit_ring`] and drive the returned [`StreamDriver`] instead.
 
 mod atomic;
 mod completion;
@@ -24,4 +24,5 @@ pub use error::{Error, Result};
 pub use fabric::{Domain, Fabric, FabricInfo};
 pub use queue::{CqData, ReceiveInfo};
 pub use rma::{ExportedRegion, RemoteAccess, RemoteRegion};
-pub use stream::{SendRecvDriver, SendRecvStream};
+pub use stream::{ByteStream, StreamDriver};
+pub use stream::{ByteStream as SendRecvStream, StreamDriver as SendRecvDriver};
