@@ -26,6 +26,10 @@ pub enum Error {
     Unexpected(&'static str),
     #[error("endpoint closed")]
     Closed,
+    #[error("a remote write consumed the message receive (CQ data {0})")]
+    RemoteWrite(u64),
+    #[error("remote write notification queue full")]
+    NotificationOverflow,
     #[error("remote access is still active; retire the endpoint before reclaiming")]
     StillPublished,
 }

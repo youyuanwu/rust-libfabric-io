@@ -22,6 +22,14 @@ providers on IPv4 loopback and opens and closes a TCP fabric and domain.
 It requires the TCP provider, not an RDMA device. To isolate it from other
 providers, run `FI_PROVIDER=tcp cargo test --locked`.
 
+On Ubuntu 24.04 with libfabric 1.17, opening a verbs domain while another
+thread exits can crash the process in the native memory monitor. The
+[workspace Cargo configuration](.cargo/config.toml) defaults
+`FI_MR_CACHE_MONITOR=disabled` for Cargo commands run here. This disables
+registration caching, not memory registration. Downstream applications using
+this libfabric version should set the variable before starting the process;
+the library does not modify the environment.
+
 ## Synchronous messages
 
 Select a provider from the `FI_EP_MSG` results for the requested address.
@@ -109,7 +117,8 @@ queries do not enable remote access.
    to `read` or `write`. Both check the advertised bounds and permissions.
    A READ fills exactly the requested buffer; a WRITE completion releases
    the source buffer but is not an application acknowledgment. No peer
-   receive is consumed. The async API also provides `try_read` and `try_write`.
+   receive is consumed by plain READ or WRITE. The async API also provides
+   `try_read` and `try_write`.
 4. Retire the connection with `Endpoint::close` or `AsyncEndpoint::abort`
    before calling `grant.try_reclaim()`. A peer acknowledgment alone cannot
    release the allocation. Dropping the receipt leaves the registration live
@@ -127,6 +136,30 @@ Keep driving progress on the target. For synchronous endpoints, a pending
 receive for a protocol acknowledgment can do this. The async driver services
 exports even without local operations. See the [TCP and RXE tests](libfabric-io/tests/rma.rs)
 for complete exchanges.
+
+## Remote completion data
+
+`send_with_data` and `write_with_data` attach a host-order `u64` to the
+peer's completion. The async API also offers `try_send_with_data` and
+`try_write_with_data`. Values that do not fit `domain().cq_data_size()` bytes
+are rejected before posting. Zero is distinct from missing data.
+
+- For SEND, use synchronous `recv_with_data` or async `recv` and inspect
+  `Received::cq_data` for `Some(CqData::Send(value))`.
+- For an expected WRITE notification, `recv_write_data` works on either
+  transport. When `domain().write_data_requires_recv()` is true, it posts a
+  zero-byte receive. The next transfer must be a WRITE with data, not a SEND.
+- When mixing messages and writes on a receive-consuming transport (e.g. RXE),
+  a posted receive can instead return `Some(CqData::Write(value))` with
+  length zero. Only the exported region changes. A plain synchronous `recv`
+  reports this as `Error::RemoteWrite(value)`.
+- On transports without `FI_RX_CQ_DATA` (e.g. TCP), WRITE notifications do
+  not consume receives. The driver queues up to 128 of them in order, even
+  while waiting for other operations. Drain them with `recv_write_data`;
+  overflow retires the endpoint with `Error::NotificationOverflow`.
+
+The tested TCP provider supports eight data bytes and RXE supports four.
+Notifications do not revoke remote access or permit early reclamation.
 
 ## Bindings
 

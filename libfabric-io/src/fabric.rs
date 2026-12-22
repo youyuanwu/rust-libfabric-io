@@ -234,7 +234,11 @@ impl Fabric {
                 .as_ref()
                 .ok_or(Error::Unexpected("missing domain attributes"))?;
             let mr_mode = attr.mr_mode as u32;
-            if (*ptr).mode & !(FI_RX_CQ_DATA | FI_LOCAL_MR) != 0 || mr_mode & FI_MR_ENDPOINT != 0 {
+            let mode = (*ptr).mode
+                | (*ptr).rx_attr.as_ref().map_or(0, |rx| rx.mode)
+                | (*ptr).tx_attr.as_ref().map_or(0, |tx| tx.mode);
+            let cq_data_size = attr.cq_data_size.min(size_of::<u64>());
+            if mode & !(FI_RX_CQ_DATA | FI_LOCAL_MR) != 0 || mr_mode & FI_MR_ENDPOINT != 0 {
                 return Err(Error::Unsupported("endpoint mode or endpoint-bound memory"));
             }
             if self.info.rma && ((*ptr).caps & RMA_CAPS != RMA_CAPS || mr_mode & !MR_MODES != 0) {
@@ -245,7 +249,9 @@ impl Fabric {
             })?;
             Ok(Domain {
                 raw,
-                local_mr: mr_mode & FI_MR_LOCAL != 0 || (*ptr).mode & FI_LOCAL_MR != 0,
+                local_mr: mr_mode & FI_MR_LOCAL != 0 || mode & FI_LOCAL_MR != 0,
+                cq_data_size,
+                rx_cq_data: mode & FI_RX_CQ_DATA != 0,
                 rma: self.info.rma,
                 mr_mode,
                 next_key: Cell::new(1),
@@ -259,6 +265,8 @@ impl Fabric {
 pub struct Domain {
     pub(crate) raw: Fid<fid_domain>,
     local_mr: bool,
+    cq_data_size: usize,
+    rx_cq_data: bool,
     rma: bool,
     mr_mode: u32,
     next_key: Cell<u64>,
@@ -277,6 +285,26 @@ impl Domain {
 
     pub fn supports_rma(&self) -> bool {
         self.rma
+    }
+
+    /// Number of host-order bytes available for remote CQ data, or zero if unsupported.
+    pub fn cq_data_size(&self) -> usize {
+        self.cq_data_size
+    }
+
+    /// Whether an incoming WRITE with CQ data consumes a posted receive.
+    pub fn write_data_requires_recv(&self) -> bool {
+        self.rx_cq_data
+    }
+
+    pub(crate) fn check_data(&self, value: u64) -> Result<()> {
+        if self.cq_data_size == 0 {
+            return Err(Error::Unsupported("remote CQ data"));
+        }
+        if self.cq_data_size < 8 && value >> (8 * self.cq_data_size) != 0 {
+            return Err(Error::InvalidArgument("CQ data exceeds negotiated width"));
+        }
+        Ok(())
     }
 
     pub(crate) fn virtual_addresses(&self) -> bool {

@@ -16,4 +16,5 @@ pub use completion::{AsyncEndpoint, CompletionDriver, Received, Submitted, TrySu
 pub use endpoint::{Endpoint, Listener};
 pub use error::{Error, Result};
 pub use fabric::{Domain, Fabric, FabricInfo};
+pub use queue::CqData;
 pub use rma::{ExportedRegion, RemoteAccess, RemoteRegion};

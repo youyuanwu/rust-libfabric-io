@@ -1,4 +1,5 @@
 use crate::endpoint::{Buffer, Operation};
+use crate::queue::{CqData, WriteQueue, receive_info};
 use crate::{Endpoint, Error, ExportedRegion, RemoteAccess, RemoteRegion, Result};
 use event_listener::Event;
 use futures_channel::oneshot;
@@ -19,6 +20,8 @@ mod tokio_fd;
 pub struct Received {
     pub buffer: Vec<u8>,
     pub len: usize,
+    /// `Write` means the receive was consumed without modifying its buffer.
+    pub cq_data: Option<CqData>,
 }
 
 /// A posted operation. Dropping the ticket detaches the waiter, not the buffer.
@@ -63,6 +66,8 @@ struct State {
 
 struct Shared {
     state: RefCell<Option<State>>,
+    writes: RefCell<WriteQueue>,
+    write_ready: Event,
     progress: AtomicWaker,
     capacity: Event,
     retry: Cell<bool>,
@@ -83,7 +88,7 @@ impl Endpoint {
     }
 
     /// Use independent transmit (SEND, READ, WRITE) and receive budgets.
-    pub fn into_async(self, depth: usize) -> Result<(AsyncEndpoint, CompletionDriver)> {
+    pub fn into_async(mut self, depth: usize) -> Result<(AsyncEndpoint, CompletionDriver)> {
         self.ep()?;
         if depth == 0 || depth > self.max_depth {
             return Err(Error::InvalidArgument(
@@ -91,6 +96,8 @@ impl Endpoint {
             ));
         }
         let shared = Rc::new(Shared {
+            writes: RefCell::new(std::mem::take(&mut self.writes)),
+            write_ready: Event::new(),
             state: RefCell::new(Some(State {
                 pending: HashMap::with_capacity(2 * depth),
                 endpoint: self,
@@ -112,7 +119,15 @@ impl AsyncEndpoint {
         &self,
         data: Vec<u8>,
     ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
-        self.post(data, Operation::Send, |done| done.buffer)
+        self.post(data, Operation::Send(None), |done| done.buffer)
+    }
+
+    pub fn try_send_with_data(
+        &self,
+        message: Vec<u8>,
+        data: u64,
+    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+        self.post(message, Operation::Send(Some(data)), |done| done.buffer)
     }
 
     /// Post a receive for up to `buffer.len()` bytes.
@@ -125,13 +140,51 @@ impl AsyncEndpoint {
 
     /// Wait for admission and local send completion.
     pub async fn send(&self, data: Vec<u8>) -> Result<Vec<u8>> {
-        self.submit(data, Operation::Send, |done| done.buffer).await
+        self.submit(data, Operation::Send(None), |done| done.buffer)
+            .await
+    }
+
+    pub async fn send_with_data(&self, message: Vec<u8>, data: u64) -> Result<Vec<u8>> {
+        self.submit(message, Operation::Send(Some(data)), |done| done.buffer)
+            .await
     }
 
     /// Wait for admission and one complete message.
     pub async fn recv(&self, buffer: Vec<u8>) -> Result<Received> {
         self.submit(buffer, Operation::Recv, std::convert::identity)
             .await
+    }
+
+    /// On `FI_RX_CQ_DATA` this posts a zero-byte receive. Otherwise wait for
+    /// an unsolicited notification, independent of posted message receives.
+    pub async fn recv_write_data(&self) -> Result<u64> {
+        let consumes_recv = {
+            if let Some(value) = self.0.writes.borrow_mut().pop() {
+                return Ok(value);
+            }
+            let guard = self.0.state.borrow();
+            let domain = guard.as_ref().ok_or(Error::Closed)?.endpoint.domain();
+            if !domain.supports_rma() {
+                return Err(Error::Unsupported("RMA not negotiated"));
+            }
+            domain.check_data(0)?;
+            domain.write_data_requires_recv()
+        };
+        if consumes_recv {
+            return match self.recv(Vec::new()).await?.cq_data {
+                Some(CqData::Write(data)) => Ok(data),
+                _ => Err(Error::Unexpected("expected remote WRITE, got a message")),
+            };
+        }
+        loop {
+            self.0.write_ready.listen().await;
+            if let Some(value) = self.0.writes.borrow_mut().pop() {
+                return Ok(value);
+            }
+            if self.0.state.borrow().is_none() {
+                return Err(Error::Closed);
+            }
+        }
     }
 
     /// Register a dedicated target buffer until the entire connection retires.
@@ -164,8 +217,19 @@ impl AsyncEndpoint {
         offset: usize,
         data: Vec<u8>,
     ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
-        let op = Operation::write(remote, offset, data.len())?;
+        let op = Operation::write(remote, offset, data.len(), None)?;
         self.post(data, op, |done| done.buffer)
+    }
+
+    pub fn try_write_with_data(
+        &self,
+        remote: RemoteRegion,
+        offset: usize,
+        src: Vec<u8>,
+        data: u64,
+    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+        let op = Operation::write(remote, offset, src.len(), Some(data))?;
+        self.post(src, op, |done| done.buffer)
     }
 
     /// Fill the entire buffer from a peer's published region.
@@ -186,8 +250,19 @@ impl AsyncEndpoint {
         offset: usize,
         data: Vec<u8>,
     ) -> Result<Vec<u8>> {
-        let op = Operation::write(remote, offset, data.len())?;
+        let op = Operation::write(remote, offset, data.len(), None)?;
         self.submit(data, op, |done| done.buffer).await
+    }
+
+    pub async fn write_with_data(
+        &self,
+        remote: RemoteRegion,
+        offset: usize,
+        src: Vec<u8>,
+        data: u64,
+    ) -> Result<Vec<u8>> {
+        let op = Operation::write(remote, offset, src.len(), Some(data))?;
+        self.submit(src, op, |done| done.buffer).await
     }
 
     async fn submit<T>(
@@ -216,6 +291,7 @@ impl AsyncEndpoint {
     ) -> std::result::Result<Submitted<T>, TrySubmitError> {
         let mut guard = self.0.state.borrow_mut();
         let state = guard.as_mut().ok_or(Error::Closed)?;
+        op.validate(state.endpoint.domain())?;
         let direction = op.flag();
         let count = if direction == FI_RECV {
             state.pending.len() - state.transmits
@@ -300,6 +376,7 @@ impl Shared {
             }
         }
         drop(state);
+        self.write_ready.notify(usize::MAX);
         self.capacity.notify(usize::MAX);
         self.progress.wake();
         result
@@ -349,15 +426,17 @@ impl CompletionDriver {
                     }
                     return Poll::Pending;
                 };
+                if let Some(data) = entry.unsolicited_write(state.endpoint.domain())? {
+                    drop(guard);
+                    self.0.writes.borrow_mut().push(data)?;
+                    self.0.write_ready.notify(usize::MAX);
+                    continue;
+                }
                 let pending = state
                     .pending
                     .get(&entry.id)
                     .ok_or(Error::Unexpected("unknown operation ID"))?;
-                if let Ok(msg) = &entry.result
-                    && msg.flags & u64::from(pending.direction) == 0
-                {
-                    return Poll::Ready(Err(Error::Unexpected("wrong completion direction")));
-                }
+                entry.validate(pending.direction)?;
                 let pending = state
                     .pending
                     .remove(&entry.id)
@@ -366,15 +445,19 @@ impl CompletionDriver {
                 drop(guard);
                 let result = entry.result.and_then(|msg| {
                     let buffer = pending.buffer.into_vec()?;
-                    let len = if pending.direction == FI_RECV {
-                        msg.len
+                    let (len, cq_data) = if pending.direction == FI_RECV {
+                        receive_info(&msg)
                     } else {
-                        buffer.len()
+                        (buffer.len(), None)
                     };
                     if len > buffer.len() {
                         return Err(Error::Unexpected("oversized receive completion"));
                     }
-                    Ok(Received { buffer, len })
+                    Ok(Received {
+                        buffer,
+                        len,
+                        cq_data,
+                    })
                 });
                 let _ = pending.done.send(result);
                 self.0.capacity.notify(usize::MAX);

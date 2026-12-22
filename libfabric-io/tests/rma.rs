@@ -1,6 +1,6 @@
 use libfabric_io::{
-    CompletionDriver, Endpoint, Error, FabricInfo, Listener, RemoteAccess, RemoteRegion, Result,
-    TrySubmitError,
+    CompletionDriver, CqData, Endpoint, Error, FabricInfo, Listener, RemoteAccess, RemoteRegion,
+    Result, TrySubmitError,
 };
 use std::ffi::CStr;
 use std::net::SocketAddr;
@@ -22,15 +22,22 @@ async fn tcp_rma() -> Result<()> {
     exchange(listen()?, c"tcp").await
 }
 
-#[tokio::test]
-async fn verbs_rma() -> Result<()> {
+fn rxe_listener() -> Result<Option<Listener>> {
     let Some(info) = FabricInfo::local_ipv4_rma()?.into_iter().find(|info| {
         info.provider_name() == c"verbs" && info.domain_name().to_bytes().starts_with(b"rxe")
     }) else {
         tracing::warn!("SKIPPED: test requires a local RXE verbs provider with RMA");
+        return Ok(None);
+    };
+    Ok(Some(info.open()?.listen()?))
+}
+
+#[tokio::test]
+async fn verbs_rma() -> Result<()> {
+    let Some(listener) = rxe_listener()? else {
         return Ok(());
     };
-    exchange(info.open()?.listen()?, c"verbs").await
+    exchange(listener, c"verbs").await
 }
 
 async fn exchange(mut listener: Listener, provider: &'static CStr) -> Result<()> {
@@ -132,7 +139,7 @@ async fn idle_target<F: Future<Output = Result<()>>>(
         let mut bytes = [0; 25];
         assert_eq!(ep.recv(&mut bytes, WAIT)?, bytes.len());
         let region = RemoteRegion::from_bytes(bytes)?;
-        ep.write(region, 0, b"done", WAIT)?;
+        ep.write_with_data(region, 0, b"done", 19, WAIT)?;
         let mut dst = [0; 4];
         ep.read(region, 0, &mut dst, WAIT)?;
         assert_eq!(&dst, b"done");
@@ -144,6 +151,7 @@ async fn idle_target<F: Future<Output = Result<()>>>(
     let work = async move {
         let mut grant = ep.export(vec![0; 4], RemoteAccess::ReadWrite)?;
         ep.send(grant.descriptor().to_bytes().to_vec()).await?;
+        assert_eq!(ep.recv_write_data().await?, 19);
         finished.await.expect("client finished RMA");
         ep.abort()?;
         assert_eq!(grant.try_reclaim()?, b"done");
@@ -165,4 +173,108 @@ fn reject_invalid_descriptors() {
         .to_bytes();
     bytes[24] = 4;
     assert!(RemoteRegion::from_bytes(bytes).is_err());
+}
+
+#[tokio::test]
+async fn tcp_remote_cq_data() -> Result<()> {
+    cq_exchange(listen()?, c"tcp").await
+}
+
+#[tokio::test]
+async fn verbs_remote_cq_data() -> Result<()> {
+    let Some(listener) = rxe_listener()? else {
+        return Ok(());
+    };
+    cq_exchange(listener, c"verbs").await
+}
+
+async fn cq_exchange(mut listener: Listener, provider: &'static CStr) -> Result<()> {
+    let addr = listener.local_addr()?;
+    let client = std::thread::spawn(move || -> Result<()> {
+        let mut ep = FabricInfo::for_connect_rma(addr)?
+            .into_iter()
+            .find(|info| info.provider_name() == provider)
+            .expect("matching provider")
+            .open()?
+            .connect(WAIT)?;
+        let posted = ep.domain().write_data_requires_recv();
+        let value = if ep.domain().cq_data_size() == 8 {
+            u64::MAX
+        } else {
+            0xdead_beef
+        };
+        let mut grant = ep.export(vec![0; 4], RemoteAccess::Write)?;
+        ep.send_with_data(&grant.descriptor().to_bytes(), 0, WAIT)?;
+        let mut peer = [42; 25];
+        if posted {
+            assert_eq!(
+                ep.recv_with_data(&mut peer, WAIT)?,
+                (0, Some(CqData::Write(value)))
+            );
+            assert_eq!(peer, [42; 25]);
+        }
+        assert_eq!(
+            ep.recv_with_data(&mut peer, WAIT)?,
+            (25, Some(CqData::Send(7)))
+        );
+        if !posted {
+            assert_eq!(ep.recv_write_data(WAIT)?, value);
+        }
+        assert_eq!(ep.recv_write_data(WAIT)?, 0);
+        let remote = RemoteRegion::from_bytes(peer)?;
+        ep.write_with_data(remote, 0, b"123", value, WAIT)?;
+        ep.send_with_data(b"ok", 8, WAIT)?;
+        ep.write_with_data(remote, 3, b"4", 0, WAIT)?;
+        assert_eq!(ep.recv(&mut [0; 1], WAIT)?, 1);
+        ep.close()?;
+        assert_eq!(grant.try_reclaim()?, b"abcd");
+        Ok(())
+    });
+    let ep = listener.accept(WAIT)?;
+    let posted = ep.domain().write_data_requires_recv();
+    let width = ep.domain().cq_data_size();
+    eprintln!("{provider:?}: CQ bytes={width}, posted receive={posted}");
+    let (ep, driver) = ep.into_async(3)?;
+    let mut grant = ep.export(vec![0; 4], RemoteAccess::Write)?;
+    let descriptor = grant.descriptor();
+    let work = async move {
+        let msg = ep.recv(vec![0; 25]).await?;
+        assert_eq!(msg.cq_data, Some(CqData::Send(0)));
+        let remote = RemoteRegion::from_bytes(msg.buffer.try_into().unwrap())?;
+        let value = if width == 8 {
+            u64::MAX
+        } else {
+            assert!(matches!(
+                ep.try_write_with_data(remote, 0, vec![0], 1u64 << 32),
+                Err(TrySubmitError::Failed(Error::InvalidArgument(_)))
+            ));
+            0xdead_beef
+        };
+        ep.write_with_data(remote, 0, b"abc".to_vec(), value)
+            .await?;
+        ep.send_with_data(descriptor.to_bytes().to_vec(), 7).await?;
+        ep.try_write_with_data(remote, 3, b"d".to_vec(), 0)
+            .unwrap()
+            .await?;
+        if posted {
+            let event = ep.recv(vec![42; 2]).await?;
+            assert_eq!(event.cq_data, Some(CqData::Write(value)));
+            assert_eq!(event.len, 0);
+            assert_eq!(event.buffer, [42; 2]);
+        }
+        let msg = ep.recv(vec![0; 2]).await?;
+        assert_eq!(msg.cq_data, Some(CqData::Send(8)));
+        assert_eq!(msg.buffer, b"ok");
+        if !posted {
+            assert_eq!(ep.recv_write_data().await?, value);
+        }
+        assert_eq!(ep.recv_write_data().await?, 0);
+        ep.send(vec![1]).await?;
+        Ok(())
+    };
+    tokio::time::timeout(WAIT, async { tokio::try_join!(driver.run(), work) })
+        .await
+        .expect("remote CQ data exchange stalled")?;
+    assert_eq!(grant.try_reclaim()?, b"1234");
+    client.join().unwrap()
 }

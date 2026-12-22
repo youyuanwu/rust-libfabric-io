@@ -1,7 +1,35 @@
 use crate::fabric::Fid;
 use crate::{Domain, Error, Fabric, Result};
 use libfabric_io_sys::*;
+use std::collections::VecDeque;
 use std::ptr::{null, null_mut};
+
+/// Remote data is in host byte order. Zero is a valid value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CqData {
+    Send(u64),
+    /// The payload was placed in an exported region, not in the receive buffer.
+    Write(u64),
+}
+
+pub(crate) const WRITE_QUEUE_SIZE: usize = 128;
+
+#[derive(Default)]
+pub(crate) struct WriteQueue(VecDeque<u64>);
+
+impl WriteQueue {
+    pub(crate) fn push(&mut self, data: u64) -> Result<()> {
+        if self.0.len() == WRITE_QUEUE_SIZE {
+            return Err(Error::NotificationOverflow);
+        }
+        self.0.push_back(data);
+        Ok(())
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<u64> {
+        self.0.pop_front()
+    }
+}
 
 fn wait_error(operation: &'static str, status: isize) -> Error {
     if status >= 0 {
@@ -86,8 +114,12 @@ impl Fid<fid_eq> {
 impl Fid<fid_cq> {
     pub(crate) fn completions(domain: &Domain, size: usize, wait_obj: fi_wait_obj) -> Result<Self> {
         let mut attr = fi_cq_attr {
-            size,
-            format: FI_CQ_FORMAT_MSG,
+            size: if domain.supports_rma() && !domain.write_data_requires_recv() {
+                size + WRITE_QUEUE_SIZE
+            } else {
+                size
+            },
+            format: FI_CQ_FORMAT_DATA,
             wait_obj,
             ..Default::default()
         };
@@ -98,20 +130,17 @@ impl Fid<fid_cq> {
         }
     }
 
-    pub(crate) fn wait_completion(&self, direction: u32, timeout: i32) -> Result<usize> {
-        let mut entry = fi_cq_msg_entry::default();
+    pub(crate) fn wait_completion(&self, timeout: i32) -> Result<Completion> {
+        let mut entry = fi_cq_data_entry::default();
         let n = unsafe { fi_cq_sread(self.ptr(), (&raw mut entry).cast(), 1, null(), timeout) };
         if n == -(FI_EAVAIL as isize) {
             let err = self.read_error()?;
             return Err(Error::fabric("fi_cq_sread", err.err, err.prov_errno));
         }
-        if n < 0 {
+        if n != 1 {
             return Err(wait_error("fi_cq_sread", n));
         }
-        if n != 1 || entry.flags & u64::from(direction) == 0 {
-            return Err(Error::Unexpected("message completion"));
-        }
-        Ok(entry.len)
+        Ok(Completion::new(entry))
     }
 
     fn read_error(&self) -> Result<fi_cq_err_entry> {
@@ -124,7 +153,7 @@ impl Fid<fid_cq> {
     }
 
     pub(crate) fn read(&self) -> Result<Option<Completion>> {
-        let mut entry = fi_cq_msg_entry::default();
+        let mut entry = fi_cq_data_entry::default();
         let n = unsafe { fi_cq_read(self.ptr(), (&raw mut entry).cast(), 1) };
         if n == -(FI_EAGAIN as isize) {
             return Ok(None);
@@ -139,14 +168,67 @@ impl Fid<fid_cq> {
         if n != 1 {
             return Err(wait_error("fi_cq_read", n));
         }
-        Ok(Some(Completion {
-            id: entry.op_context.addr(),
-            result: Ok(entry),
-        }))
+        Ok(Some(Completion::new(entry)))
     }
 }
 
 pub(crate) struct Completion {
     pub(crate) id: usize,
-    pub(crate) result: Result<fi_cq_msg_entry>,
+    pub(crate) result: Result<fi_cq_data_entry>,
+}
+
+impl Completion {
+    fn new(entry: fi_cq_data_entry) -> Self {
+        Self {
+            id: entry.op_context.addr(),
+            result: Ok(entry),
+        }
+    }
+
+    /// Without FI_RX_CQ_DATA a WRITE notification has no local operation.
+    pub(crate) fn unsolicited_write(&self, domain: &Domain) -> Result<Option<u64>> {
+        let Ok(entry) = &self.result else {
+            return Ok(None);
+        };
+        if entry.flags & u64::from(FI_REMOTE_WRITE) == 0 {
+            return Ok(None);
+        }
+        if entry.flags & u64::from(FI_REMOTE_CQ_DATA) == 0 || !domain.supports_rma() {
+            return Err(Error::Unexpected("remote write without negotiated CQ data"));
+        }
+        if domain.write_data_requires_recv() {
+            return Ok(None);
+        }
+        if self.id != 0 {
+            return Err(Error::Unexpected(
+                "unsolicited write with operation context",
+            ));
+        }
+        Ok(Some(entry.data))
+    }
+
+    pub(crate) fn validate(&self, direction: u32) -> Result<()> {
+        if let Ok(entry) = &self.result {
+            let matches = if entry.flags & u64::from(FI_REMOTE_WRITE) != 0 {
+                direction == FI_RECV
+            } else {
+                entry.flags & u64::from(direction) != 0
+            };
+            if !matches {
+                return Err(Error::Unexpected("wrong completion direction"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn receive_info(entry: &fi_cq_data_entry) -> (usize, Option<CqData>) {
+    if entry.flags & u64::from(FI_REMOTE_WRITE) != 0 {
+        // The provider may report the RMA payload length, not bytes in the receive.
+        (0, Some(CqData::Write(entry.data)))
+    } else {
+        let data =
+            (entry.flags & u64::from(FI_REMOTE_CQ_DATA) != 0).then_some(CqData::Send(entry.data));
+        (entry.len, data)
+    }
 }

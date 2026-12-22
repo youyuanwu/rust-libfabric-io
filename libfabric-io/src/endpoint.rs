@@ -1,5 +1,6 @@
 use crate::error::{check, milliseconds};
 use crate::fabric::{Fid, Info};
+use crate::queue::{CqData, WriteQueue, receive_info};
 use crate::rma::Export;
 use crate::{Domain, Error, Fabric, RemoteAccess, RemoteRegion, Result};
 use libfabric_io_sys::*;
@@ -7,7 +8,7 @@ use socket2::{SockAddr, SockAddrStorage};
 use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::ptr::{NonNull, null, null_mut};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A passive message endpoint. Each accepted connection owns separate queues.
 pub struct Listener {
@@ -129,6 +130,7 @@ pub struct Endpoint {
     pub(crate) max_depth: usize,
     pub(crate) protocol: u32,
     pub(crate) exports: Vec<Export>,
+    pub(crate) writes: WriteQueue,
     domain: Domain,
 }
 
@@ -167,6 +169,7 @@ impl Endpoint {
             max_depth,
             protocol,
             exports: Vec::new(),
+            writes: WriteQueue::default(),
             domain,
         })
     }
@@ -193,18 +196,61 @@ impl Endpoint {
 
     /// Wait for local send completion, not for the peer to consume the message.
     pub fn send(&mut self, message: &[u8], timeout: Duration) -> Result<()> {
-        self.transfer(message.to_vec(), Operation::Send, timeout)?;
+        self.transfer(message.to_vec(), Operation::Send(None), timeout)?;
+        Ok(())
+    }
+
+    /// Send one message with remote completion data.
+    pub fn send_with_data(&mut self, message: &[u8], data: u64, timeout: Duration) -> Result<()> {
+        self.transfer(message.to_vec(), Operation::Send(Some(data)), timeout)?;
         Ok(())
     }
 
     /// Receive one message. The destination is unchanged on error.
     pub fn recv(&mut self, dest: &mut [u8], timeout: Duration) -> Result<usize> {
-        let (buf, len) = self.transfer(vec![0; dest.len()], Operation::Recv, timeout)?;
+        match self.recv_with_data(dest, timeout)? {
+            (_, Some(CqData::Write(data))) => Err(Error::RemoteWrite(data)),
+            (len, _) => Ok(len),
+        }
+    }
+
+    /// Post a receive. A WRITE notification consumes it only with `FI_RX_CQ_DATA`.
+    pub fn recv_with_data(
+        &mut self,
+        dest: &mut [u8],
+        timeout: Duration,
+    ) -> Result<(usize, Option<CqData>)> {
+        let (buf, entry) = self.transfer(vec![0; dest.len()], Operation::Recv, timeout)?;
+        let (len, data) = receive_info(&entry);
         if len > dest.len() {
             return Err(Error::Unexpected("oversized receive completion"));
         }
         dest[..len].copy_from_slice(&buf.data[..len]);
-        Ok(len)
+        Ok((len, data))
+    }
+
+    /// Wait for a WRITE notification. On receive-consuming transports the next
+    /// incoming operation must be a WRITE with data, not a message.
+    pub fn recv_write_data(&mut self, timeout: Duration) -> Result<u64> {
+        self.ep()?;
+        if !self.domain.supports_rma() {
+            return Err(Error::Unsupported("RMA not negotiated"));
+        }
+        self.domain.check_data(0)?;
+        if self.domain.write_data_requires_recv() {
+            let (_, data) = self.recv_with_data(&mut [], timeout)?;
+            return match data {
+                Some(CqData::Write(value)) => Ok(value),
+                _ => Err(Error::Unexpected("expected remote WRITE, got a message")),
+            };
+        }
+        if let Some(data) = self.writes.pop() {
+            return Ok(data);
+        }
+        self.completions
+            .wait_completion(milliseconds(timeout)?)?
+            .unsolicited_write(&self.domain)?
+            .ok_or(Error::Unexpected("expected unsolicited WRITE notification"))
     }
 
     /// Read exactly `dest.len()` bytes without consuming a peer receive.
@@ -229,7 +275,21 @@ impl Endpoint {
         src: &[u8],
         timeout: Duration,
     ) -> Result<()> {
-        let op = Operation::write(remote, offset, src.len())?;
+        let op = Operation::write(remote, offset, src.len(), None)?;
+        self.transfer(src.to_vec(), op, timeout)?;
+        Ok(())
+    }
+
+    /// Write to a peer region and generate a remote CQ notification.
+    pub fn write_with_data(
+        &mut self,
+        remote: RemoteRegion,
+        offset: usize,
+        src: &[u8],
+        data: u64,
+        timeout: Duration,
+    ) -> Result<()> {
+        let op = Operation::write(remote, offset, src.len(), Some(data))?;
         self.transfer(src.to_vec(), op, timeout)?;
         Ok(())
     }
@@ -244,21 +304,43 @@ impl Endpoint {
         data: Vec<u8>,
         op: Operation,
         timeout: Duration,
-    ) -> Result<(Buffer, usize)> {
+    ) -> Result<(Buffer, fi_cq_data_entry)> {
         let timeout = milliseconds(timeout)?;
         let ep = self.ep()?.ptr();
+        op.validate(&self.domain)?;
         let direction = op.flag();
         let mut buffer = Buffer::new(&self.domain, data, direction)?;
-        unsafe { buffer.post(ep, op, null_mut())? };
+        // Reserve null for unsolicited notifications, even with only one post.
+        unsafe { buffer.post(ep, op, std::ptr::without_provenance_mut(1))? };
         self.pending = Some(buffer);
-        match self.completions.wait_completion(direction, timeout) {
-            Ok(len) => Ok((self.pending.take().unwrap(), len)),
+        match self.wait_posted(direction, timeout) {
+            Ok(entry) => Ok((self.pending.take().unwrap(), entry)),
             Err(error) => {
                 if let Err(close) = self.retire() {
                     tracing::error!(%close, "endpoint close failed; retaining pending storage");
                 }
                 Err(error)
             }
+        }
+    }
+
+    fn wait_posted(&mut self, direction: u32, timeout: i32) -> Result<fi_cq_data_entry> {
+        let start = Instant::now();
+        let mut remaining = timeout;
+        loop {
+            let entry = self.completions.wait_completion(remaining)?;
+            if let Some(data) = entry.unsolicited_write(&self.domain)? {
+                self.writes.push(data)?;
+                remaining = milliseconds(
+                    Duration::from_millis(timeout as u64).saturating_sub(start.elapsed()),
+                )?;
+                continue;
+            }
+            if entry.id != 1 {
+                return Err(Error::Unexpected("unknown synchronous operation ID"));
+            }
+            entry.validate(direction)?;
+            return entry.result;
         }
     }
 
@@ -290,10 +372,17 @@ impl Drop for Endpoint {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
-    Send,
+    Send(Option<u64>),
     Recv,
-    Read { addr: u64, key: u64 },
-    Write { addr: u64, key: u64 },
+    Read {
+        addr: u64,
+        key: u64,
+    },
+    Write {
+        addr: u64,
+        key: u64,
+        data: Option<u64>,
+    },
 }
 
 impl Operation {
@@ -304,16 +393,32 @@ impl Operation {
         })
     }
 
-    pub(crate) fn write(remote: RemoteRegion, offset: usize, len: usize) -> Result<Self> {
+    pub(crate) fn write(
+        remote: RemoteRegion,
+        offset: usize,
+        len: usize,
+        data: Option<u64>,
+    ) -> Result<Self> {
         Ok(Self::Write {
             addr: remote.checked_addr(offset, len, RemoteAccess::Write)?,
             key: remote.key(),
+            data,
         })
+    }
+
+    pub(crate) fn validate(self, domain: &Domain) -> Result<()> {
+        match self {
+            Self::Send(Some(data))
+            | Self::Write {
+                data: Some(data), ..
+            } => domain.check_data(data),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn flag(self) -> u32 {
         match self {
-            Self::Send => FI_SEND,
+            Self::Send(_) => FI_SEND,
             Self::Recv => FI_RECV,
             Self::Read { .. } => FI_READ,
             Self::Write { .. } => FI_WRITE,
@@ -378,9 +483,13 @@ impl Buffer {
             .map_or(null_mut(), |mr| unsafe { fi_mr_desc(mr.ptr()) });
         unsafe {
             match op {
-                Operation::Send => check(
+                Operation::Send(None) => check(
                     "fi_send",
                     fi_send(ep, ptr, len, desc, FI_ADDR_UNSPEC, context) as i32,
+                ),
+                Operation::Send(Some(data)) => check(
+                    "fi_senddata",
+                    fi_senddata(ep, ptr, len, desc, data, FI_ADDR_UNSPEC, context) as i32,
                 ),
                 Operation::Recv => check(
                     "fi_recv",
@@ -390,9 +499,22 @@ impl Buffer {
                     "fi_read",
                     fi_read(ep, ptr, len, desc, FI_ADDR_UNSPEC, addr, key, context) as i32,
                 ),
-                Operation::Write { addr, key } => check(
+                Operation::Write {
+                    addr,
+                    key,
+                    data: None,
+                } => check(
                     "fi_write",
                     fi_write(ep, ptr, len, desc, FI_ADDR_UNSPEC, addr, key, context) as i32,
+                ),
+                Operation::Write {
+                    addr,
+                    key,
+                    data: Some(data),
+                } => check(
+                    "fi_writedata",
+                    fi_writedata(ep, ptr, len, desc, data, FI_ADDR_UNSPEC, addr, key, context)
+                        as i32,
                 ),
             }
         }
