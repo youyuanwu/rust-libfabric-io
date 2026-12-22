@@ -2,7 +2,8 @@
 
 An independent Rust workspace for [libfabric](https://github.com/ofiwg/libfabric)
 (OpenFabrics Interfaces). [libfabric-io](libfabric-io/) provides safe synchronous
-and completion-based async messaging, RMA and 64-bit atomics over
+and completion-based async messaging, tagged transfers, reliable datagrams,
+RMA and 64-bit atomics over
 [libfabric-io-sys](libfabric-io-sys/), the raw C API.
 
 ## Build and test
@@ -29,6 +30,11 @@ thread exits can crash the process in the native memory monitor. The
 registration caching, not memory registration. Downstream applications using
 this libfabric version should set the variable before starting the process;
 the library does not modify the environment.
+
+The workspace also sets `FI_UNIVERSE_SIZE=8` for its small test groups.
+RxM sizes an internal verbs completion queue using this estimate; its default
+can exceed RXE's queue limit and cause `fi_enable` to fail with `FI_EINVAL`.
+Applications should set this according to their own process count.
 
 ## Synchronous messages
 
@@ -99,6 +105,55 @@ async fn exchange(endpoint: Endpoint) -> Result<Vec<u8>> {
   still consume a message. Use `abort()` to retire the entire connection.
 - The driver stops after the last handle and ticket are dropped. Dropping the
   driver closes the endpoint and wakes outstanding waiters with `Error::Closed`.
+
+## Tagged messages
+
+Use `FabricInfo::for_listen_tagged` and `FabricInfo::for_connect_tagged` for
+connected endpoints, or use the reliable datagram queries below. These
+profiles request both `FI_MSG` and `FI_TAGGED` with 64 independently maskable
+tag bits. Ordinary message discovery does not require tagged support.
+
+`send_tagged` sends a message with a `u64` tag. `recv_tagged` matches when
+`sent_tag & !ignore == requested_tag & !ignore`. Use `0` for exact matching
+or `u64::MAX` to accept any tag. Tagged and ordinary receives match separate
+message queues. `ReceiveInfo::tag` (synchronous) and `Received::tag` (async)
+carry the actual matched tag, including ignored bits. `Some(0)` is distinct
+from an untagged message.
+
+## Reliable datagrams
+
+`FI_EP_RDM` needs no listener or explicit connection. Use `for_rdm` to bind
+a specific IP address or `local_ipv4_rdm()` to enumerate local interfaces.
+Exchange the bound addresses out of band and register peers at each end:
+
+```rust
+use libfabric_io::{Endpoint, FabricInfo};
+use std::net::SocketAddr;
+
+fn bind(local: SocketAddr) -> Result<Endpoint, Box<dyn std::error::Error>> {
+    let info = FabricInfo::for_rdm(local)?
+        .into_iter()
+        .find(|info| info.provider_name() == c"tcp;ofi_rxm")
+        .ok_or("TCP/RxM provider unavailable")?;
+    let endpoint = info.open()?.bind_rdm()?;
+    println!("Bound to {}", endpoint.local_addr()?);
+    Ok(endpoint)
+}
+```
+
+- `add_peer(addr)` inserts a destination into this endpoint's address vector.
+  Repeated insertion is idempotent. Peers remain registered until close.
+- Use `send_to` or `send_tagged_to` with a registered address. `recv_from`
+  (synchronous), `recv` (async) and `recv_tagged` receive from any peer;
+  `source` is `Some(addr)` when the provider identifies a registered sender.
+- `into_async` uses the same driver and ticket budgets as connected endpoints.
+  Use `bind_rdm_fd` for Tokio FD waits. RxM establishes connections lazily;
+  the driver must run on both sides. Immediate submissions can return
+  `WouldBlock` during setup. Synchronous operations drive retries and
+  completion within one timeout.
+
+See the [tagged and datagram tests](libfabric-io/tests/tagged.rs) for
+connected sockets, TCP/RxM and RXE/RxM exchanges.
 
 ## Remote memory access
 

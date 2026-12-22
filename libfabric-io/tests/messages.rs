@@ -68,6 +68,14 @@ fn ping_pong(mut listener: Listener, provider: &'static CStr) -> Result<()> {
     let mut endpoint = listener.accept(WAIT)?;
     drop(listener);
     assert!(matches!(
+        endpoint.send_tagged(1, b"not negotiated", WAIT),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        endpoint.add_peer(addr),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
         endpoint.export(vec![1], RemoteAccess::Read),
         Err(Error::Unsupported(_))
     ));

@@ -32,7 +32,7 @@ fn register<T>(queue: &Fid<T>) -> Result<AsyncFd<OwnedFd>> {
 
 impl CompletionDriver {
     /// Park on provider wait FDs in an I/O-enabled Tokio runtime.
-    /// Returns an error if either queue cannot expose an FD.
+    /// Returns an error if a required queue cannot expose an FD.
     pub async fn run_tokio(self) -> Result<()> {
         let (cq, eq) = {
             let guard = self.0.state.borrow();
@@ -41,17 +41,24 @@ impl CompletionDriver {
             };
             (
                 register(&state.endpoint.completions)?,
-                register(&state.endpoint.events)?,
+                state.endpoint.events().map(register).transpose()?,
             )
         };
         self.drive(|ep, cx| {
-            let mut queues = [ep.completions.fid(), ep.events.fid()];
-            let status = unsafe { fi_trywait(ep.domain().fabric().ptr(), queues.as_mut_ptr(), 2) };
+            let mut queues = [ep.completions.fid(), std::ptr::null_mut()];
+            let count = if let Some(events) = ep.events() {
+                queues[1] = events.fid();
+                2
+            } else {
+                1
+            };
+            let status =
+                unsafe { fi_trywait(ep.domain().fabric().ptr(), queues.as_mut_ptr(), count) };
             if status == -(FI_EAGAIN as i32) {
                 return Ok(true);
             }
             check("fi_trywait", status)?;
-            for fd in [&cq, &eq] {
+            for fd in std::iter::once(&cq).chain(eq.as_ref()) {
                 if let std::task::Poll::Ready(mut ready) = fd.poll_read_ready(cx)? {
                     ready.clear_ready();
                     return Ok(true);

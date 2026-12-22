@@ -1,7 +1,9 @@
 use crate::fabric::Fid;
+use crate::rdm::AddressVector;
 use crate::{Domain, Error, Fabric, Result};
 use libfabric_io_sys::*;
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::ptr::{null, null_mut};
 
 /// Remote data is in host byte order. Zero is a valid value.
@@ -10,6 +12,16 @@ pub enum CqData {
     Send(u64),
     /// The payload was placed in an exported region, not in the receive buffer.
     Write(u64),
+}
+
+/// Metadata for a single completed receive. Source addresses are available
+/// when the RDM provider matches a peer in this endpoint's address vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiveInfo {
+    pub len: usize,
+    pub cq_data: Option<CqData>,
+    pub tag: Option<u64>,
+    pub source: Option<SocketAddr>,
 }
 
 pub(crate) const WRITE_QUEUE_SIZE: usize = 128;
@@ -119,7 +131,11 @@ impl Fid<fid_cq> {
             } else {
                 size
             },
-            format: FI_CQ_FORMAT_DATA,
+            format: if domain.supports_tagged() {
+                FI_CQ_FORMAT_TAGGED
+            } else {
+                FI_CQ_FORMAT_DATA
+            },
             wait_obj,
             ..Default::default()
         };
@@ -130,17 +146,41 @@ impl Fid<fid_cq> {
         }
     }
 
-    pub(crate) fn wait_completion(&self, timeout: i32) -> Result<Completion> {
-        let mut entry = fi_cq_data_entry::default();
-        let n = unsafe { fi_cq_sread(self.ptr(), (&raw mut entry).cast(), 1, null(), timeout) };
+    pub(crate) fn wait_completion(
+        &self,
+        timeout: i32,
+        av: Option<&AddressVector>,
+    ) -> Result<Completion> {
+        // FI_CQ_FORMAT_DATA fills the common prefix; only TAGGED also writes tag.
+        let mut entry = fi_cq_tagged_entry::default();
+        let mut source = FI_ADDR_NOTAVAIL;
+        let operation = if av.is_some() {
+            "fi_cq_sreadfrom"
+        } else {
+            "fi_cq_sread"
+        };
+        let n = unsafe {
+            if av.is_some() {
+                fi_cq_sreadfrom(
+                    self.ptr(),
+                    (&raw mut entry).cast(),
+                    1,
+                    &mut source,
+                    null(),
+                    timeout,
+                )
+            } else {
+                fi_cq_sread(self.ptr(), (&raw mut entry).cast(), 1, null(), timeout)
+            }
+        };
         if n == -(FI_EAVAIL as isize) {
             let err = self.read_error()?;
-            return Err(Error::fabric("fi_cq_sread", err.err, err.prov_errno));
+            return Err(Error::fabric(operation, err.err, err.prov_errno));
         }
         if n != 1 {
-            return Err(wait_error("fi_cq_sread", n));
+            return Err(wait_error(operation, n));
         }
-        Ok(Completion::new(entry))
+        Ok(Completion::new(entry, av, source))
     }
 
     fn read_error(&self) -> Result<fi_cq_err_entry> {
@@ -152,9 +192,21 @@ impl Fid<fid_cq> {
         Ok(err)
     }
 
-    pub(crate) fn read(&self) -> Result<Option<Completion>> {
-        let mut entry = fi_cq_data_entry::default();
-        let n = unsafe { fi_cq_read(self.ptr(), (&raw mut entry).cast(), 1) };
+    pub(crate) fn read(&self, av: Option<&AddressVector>) -> Result<Option<Completion>> {
+        let mut entry = fi_cq_tagged_entry::default();
+        let mut source = FI_ADDR_NOTAVAIL;
+        let operation = if av.is_some() {
+            "fi_cq_readfrom"
+        } else {
+            "fi_cq_read"
+        };
+        let n = unsafe {
+            if av.is_some() {
+                fi_cq_readfrom(self.ptr(), (&raw mut entry).cast(), 1, &mut source)
+            } else {
+                fi_cq_read(self.ptr(), (&raw mut entry).cast(), 1)
+            }
+        };
         if n == -(FI_EAGAIN as isize) {
             return Ok(None);
         }
@@ -162,25 +214,28 @@ impl Fid<fid_cq> {
             let err = self.read_error()?;
             return Ok(Some(Completion {
                 id: err.op_context.addr(),
-                result: Err(Error::fabric("fi_cq_read", err.err, err.prov_errno)),
+                source: None,
+                result: Err(Error::fabric(operation, err.err, err.prov_errno)),
             }));
         }
         if n != 1 {
-            return Err(wait_error("fi_cq_read", n));
+            return Err(wait_error(operation, n));
         }
-        Ok(Some(Completion::new(entry)))
+        Ok(Some(Completion::new(entry, av, source)))
     }
 }
 
 pub(crate) struct Completion {
     pub(crate) id: usize,
-    pub(crate) result: Result<fi_cq_data_entry>,
+    pub(crate) result: Result<fi_cq_tagged_entry>,
+    pub(crate) source: Option<SocketAddr>,
 }
 
 impl Completion {
-    fn new(entry: fi_cq_data_entry) -> Self {
+    fn new(entry: fi_cq_tagged_entry, av: Option<&AddressVector>, source: fi_addr_t) -> Self {
         Self {
             id: entry.op_context.addr(),
+            source: av.and_then(|av| av.source(source)),
             result: Ok(entry),
         }
     }
@@ -222,13 +277,20 @@ impl Completion {
     }
 }
 
-pub(crate) fn receive_info(entry: &fi_cq_data_entry) -> (usize, Option<CqData>) {
-    if entry.flags & u64::from(FI_REMOTE_WRITE) != 0 {
+pub(crate) fn receive_info(entry: &fi_cq_tagged_entry, source: Option<SocketAddr>) -> ReceiveInfo {
+    let (len, cq_data) = if entry.flags & u64::from(FI_REMOTE_WRITE) != 0 {
         // The provider may report the RMA payload length, not bytes in the receive.
         (0, Some(CqData::Write(entry.data)))
     } else {
         let data =
             (entry.flags & u64::from(FI_REMOTE_CQ_DATA) != 0).then_some(CqData::Send(entry.data));
         (entry.len, data)
+    };
+    let tag = (entry.flags & u64::from(FI_TAGGED) != 0).then_some(entry.tag);
+    ReceiveInfo {
+        len,
+        cq_data,
+        tag,
+        source,
     }
 }

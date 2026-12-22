@@ -11,6 +11,10 @@ use std::rc::Rc;
 
 const RMA_CAPS: u64 = (FI_RMA | FI_READ | FI_WRITE | FI_REMOTE_READ | FI_REMOTE_WRITE) as u64;
 const ATOMIC_CAPS: u64 = RMA_CAPS | FI_ATOMIC as u64;
+const TAGGED_CAPS: u64 = FI_TAGGED as u64;
+const RDM_CAPS: u64 = TAGGED_CAPS | FI_SOURCE;
+// Alternating single-bit fields allow arbitrary 64-bit ignore masks.
+const TAG_FORMAT: u64 = 0xaaaa_aaaa_aaaa_aaaa;
 const MR_MODES: u32 = FI_MR_LOCAL | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED | FI_MR_PROV_KEY;
 
 pub(crate) struct Fid<T>(NonNull<T>);
@@ -56,7 +60,7 @@ impl Drop for Info {
     }
 }
 
-/// One provider's negotiated `FI_EP_MSG` configuration for a socket address.
+/// One provider's negotiated endpoint configuration for a socket address.
 pub struct FabricInfo {
     pub(crate) raw: Info,
     pub(crate) source: bool,
@@ -75,6 +79,27 @@ impl FabricInfo {
 
     pub fn for_connect(addr: SocketAddr) -> Result<Vec<Self>> {
         Self::discover(Some(addr), false, 0)
+    }
+
+    pub fn for_listen_tagged(addr: SocketAddr) -> Result<Vec<Self>> {
+        Self::discover(Some(addr), true, TAGGED_CAPS)
+    }
+
+    pub fn for_connect_tagged(addr: SocketAddr) -> Result<Vec<Self>> {
+        Self::discover(Some(addr), false, TAGGED_CAPS)
+    }
+
+    /// Discover reliable datagram endpoints with tagged and untagged messaging.
+    pub fn for_rdm(addr: SocketAddr) -> Result<Vec<Self>> {
+        Self::discover(Some(addr), true, RDM_CAPS)
+    }
+
+    pub fn local_ipv4_rdm() -> Result<Vec<Self>> {
+        Self::discover(None, true, RDM_CAPS)
+    }
+
+    pub fn is_rdm(&self) -> bool {
+        self.extra_caps == RDM_CAPS
     }
 
     /// Enumerate local message providers with bidirectional RMA.
@@ -106,12 +131,16 @@ impl FabricInfo {
     }
 
     fn discover(addr: Option<SocketAddr>, source: bool, extra_caps: u64) -> Result<Vec<Self>> {
+        let rdm = extra_caps == RDM_CAPS;
+        let tagged = extra_caps & TAGGED_CAPS != 0;
         let mut ep_attr = fi_ep_attr {
-            type_: FI_EP_MSG,
+            type_: if rdm { FI_EP_RDM } else { FI_EP_MSG },
+            mem_tag_format: if tagged { TAG_FORMAT } else { 0 },
             ..Default::default()
         };
         let mut domain_attr = fi_domain_attr {
             mr_mode: MR_MODES as i32,
+            av_type: if rdm { FI_AV_TABLE } else { FI_AV_UNSPEC },
             ..Default::default()
         };
         let mut tx_attr = fi_tx_attr::default();
@@ -128,7 +157,7 @@ impl FabricInfo {
             ..Default::default()
         };
         // Omitted TX hints can retain FI_INJECT, which excludes fetch and compare.
-        if extra_caps == ATOMIC_CAPS {
+        if extra_caps == ATOMIC_CAPS || tagged {
             hints.tx_attr = &raw mut tx_attr;
         }
         let address = addr.map(SockAddr::from);
@@ -177,12 +206,13 @@ impl FabricInfo {
             if info.caps & extra_caps != extra_caps {
                 continue;
             }
-            if extra_caps == ATOMIC_CAPS {
-                let attr = unsafe { info.ep_attr.as_ref() }
-                    .ok_or(Error::Unexpected("missing endpoint attributes"))?;
-                if !crate::atomic::supported_protocol(attr.protocol) {
-                    continue;
-                }
+            let attr = unsafe { info.ep_attr.as_ref() }
+                .ok_or(Error::Unexpected("missing endpoint attributes"))?;
+            if attr.type_ != ep_attr.type_
+                || (tagged && attr.mem_tag_format != TAG_FORMAT)
+                || (extra_caps == ATOMIC_CAPS && !crate::atomic::supported_protocol(attr.protocol))
+            {
+                continue;
             }
             let selection = Self {
                 raw,
@@ -272,6 +302,15 @@ impl Fabric {
                 return Err(Error::Unsupported("endpoint mode or endpoint-bound memory"));
             }
             let requested = self.info.extra_caps;
+            let ep = (*ptr)
+                .ep_attr
+                .as_ref()
+                .ok_or(Error::Unexpected("missing endpoint attributes"))?;
+            if self.info.is_rdm() != (ep.type_ == FI_EP_RDM)
+                || (requested & TAGGED_CAPS != 0 && ep.mem_tag_format != TAG_FORMAT)
+            {
+                return Err(Error::Unsupported("endpoint type or tag format"));
+            }
             if requested != 0 && ((*ptr).caps & requested != requested || mr_mode & !MR_MODES != 0)
             {
                 return Err(Error::Unsupported(
@@ -319,6 +358,10 @@ impl Domain {
 
     pub fn supports_rma(&self) -> bool {
         self.extra_caps & u64::from(FI_RMA) != 0
+    }
+
+    pub fn supports_tagged(&self) -> bool {
+        self.extra_caps & TAGGED_CAPS != 0
     }
 
     /// Whether `FI_ATOMIC` was negotiated. Each endpoint also checks CAS and FAA.

@@ -1,6 +1,7 @@
 use crate::error::{check, milliseconds};
 use crate::fabric::{Fid, Info};
-use crate::queue::{CqData, WriteQueue, receive_info};
+use crate::queue::{CqData, ReceiveInfo, WriteQueue, receive_info};
+use crate::rdm::AddressVector;
 use crate::rma::Export;
 use crate::{Domain, Error, Fabric, RemoteAccess, RemoteRegion, Result};
 use libfabric_io_sys::*;
@@ -18,9 +19,30 @@ pub struct Listener {
 }
 
 impl Fabric {
+    /// Bind a connectionless reliable datagram endpoint. No listen or accept is needed.
+    pub fn bind_rdm(&self) -> Result<Endpoint> {
+        self.bind_with_wait(FI_WAIT_UNSPEC)
+    }
+
+    /// Bind a reliable datagram endpoint with a waitable completion FD.
+    pub fn bind_rdm_fd(&self) -> Result<Endpoint> {
+        self.bind_with_wait(FI_WAIT_FD)
+    }
+
+    fn bind_with_wait(&self, wait: fi_wait_obj) -> Result<Endpoint> {
+        if !self.info.is_rdm() {
+            return Err(Error::InvalidArgument("bind_rdm requires RDM discovery"));
+        }
+        let endpoint = Endpoint::open(self, &self.info.raw, wait)?;
+        endpoint.enable()?;
+        Ok(endpoint)
+    }
+
     pub fn listen(self) -> Result<Listener> {
-        if !self.info.source {
-            return Err(Error::InvalidArgument("listen requires a local address"));
+        if !self.info.source || self.info.is_rdm() {
+            return Err(Error::InvalidArgument(
+                "listen requires a local message endpoint",
+            ));
         }
         let events = Fid::events(&self, FI_WAIT_UNSPEC)?;
         let pep = unsafe {
@@ -62,28 +84,32 @@ impl Fabric {
                 fi_connect(endpoint.ep()?.ptr(), dest, null(), 0),
             )?
         };
-        endpoint.events.wait_event(FI_CONNECTED, timeout)?;
+        endpoint.wait_connected(timeout)?;
         Ok(endpoint)
+    }
+}
+
+fn local_addr<T>(handle: &Fid<T>) -> Result<SocketAddr> {
+    let mut storage = SockAddrStorage::zeroed();
+    let mut len = size_of_val(&storage);
+    unsafe {
+        check(
+            "fi_getname",
+            fi_getname(handle.fid(), (&raw mut storage).cast(), &mut len),
+        )?;
+        if len > size_of_val(&storage) {
+            return Err(Error::Unexpected("oversized socket address"));
+        }
+        SockAddr::new(storage, len as _)
+            .as_socket()
+            .ok_or(Error::Unexpected("non-IP address"))
     }
 }
 
 impl Listener {
     /// Returns the bound address, including the assigned port when binding port zero.
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        let mut storage = SockAddrStorage::zeroed();
-        let mut len = size_of_val(&storage);
-        unsafe {
-            check(
-                "fi_getname",
-                fi_getname(self.pep.fid(), (&raw mut storage).cast(), &mut len),
-            )?;
-            if len > size_of_val(&storage) {
-                return Err(Error::Unexpected("oversized socket address"));
-            }
-            SockAddr::new(storage, len as _)
-                .as_socket()
-                .ok_or(Error::Unexpected("non-IP address"))
-        }
+        local_addr(&self.pep)
     }
 
     /// Wait for a request and then for connection establishment, each up to `timeout`.
@@ -115,17 +141,22 @@ impl Listener {
         // rather than passing the same request handle to fi_reject.
         endpoint.enable()?;
         unsafe { check("fi_accept", fi_accept(endpoint.ep()?.ptr(), null(), 0))? };
-        endpoint.events.wait_event(FI_CONNECTED, timeout)?;
+        endpoint.wait_connected(timeout)?;
         Ok(endpoint)
     }
 }
 
-/// An established `FI_EP_MSG` connection with one operation at a time.
+enum Binding {
+    Connected(Fid<fid_eq>),
+    Datagram(AddressVector),
+}
+
+/// An established `FI_EP_MSG` or bound `FI_EP_RDM` endpoint.
 /// A failed completion wait retires the connection, including on timeout.
 pub struct Endpoint {
     ep: Option<Fid<fid_ep>>,
     pending: Option<Buffer>,
-    pub(crate) events: Fid<fid_eq>,
+    binding: Binding,
     pub(crate) completions: Fid<fid_cq>,
     pub(crate) max_depth: usize,
     pub(crate) protocol: u32,
@@ -137,7 +168,11 @@ pub struct Endpoint {
 impl Endpoint {
     fn open(fabric: &Fabric, info: &Info, wait: fi_wait_obj) -> Result<Self> {
         let domain = fabric.domain_for(info)?;
-        let events = Fid::events(fabric, wait)?;
+        let binding = if fabric.info.is_rdm() {
+            Binding::Datagram(AddressVector::open(&domain, fabric.info.address()?)?)
+        } else {
+            Binding::Connected(Fid::events(fabric, wait)?)
+        };
         let (max_depth, protocol) = unsafe {
             let info = info.0.as_ref();
             let attr = info
@@ -164,7 +199,7 @@ impl Endpoint {
         Ok(Self {
             ep: Some(ep),
             pending: None,
-            events,
+            binding,
             completions,
             max_depth,
             protocol,
@@ -181,17 +216,66 @@ impl Endpoint {
     fn enable(&self) -> Result<()> {
         let ep = self.ep()?.ptr();
         unsafe {
-            check("fi_ep_bind(EQ)", fi_ep_bind(ep, self.events.fid(), 0))?;
+            match &self.binding {
+                Binding::Connected(eq) => check("fi_ep_bind(EQ)", fi_ep_bind(ep, eq.fid(), 0))?,
+                Binding::Datagram(av) => check("fi_ep_bind(AV)", fi_ep_bind(ep, av.raw.fid(), 0))?,
+            }
             check(
                 "fi_ep_bind(CQ)",
                 fi_ep_bind(ep, self.completions.fid(), u64::from(FI_TRANSMIT | FI_RECV)),
             )?;
             check("fi_enable", fi_enable(ep))?;
+            if self.domain.supports_tagged() {
+                let ops = (*ep).tagged;
+                if ops.is_null()
+                    || (*ops).size < size_of::<fi_ops_tagged>()
+                    || (*ops).send.is_none()
+                    || (*ops).recv.is_none()
+                {
+                    return Err(Error::Unsupported("missing tagged operations"));
+                }
+            }
         }
         if self.domain.supports_atomics() {
             crate::atomic::validate_endpoint(self)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn events(&self) -> Option<&Fid<fid_eq>> {
+        match &self.binding {
+            Binding::Connected(eq) => Some(eq),
+            Binding::Datagram(_) => None,
+        }
+    }
+
+    pub(crate) fn addresses(&self) -> Option<&AddressVector> {
+        match &self.binding {
+            Binding::Connected(_) => None,
+            Binding::Datagram(av) => Some(av),
+        }
+    }
+
+    fn wait_connected(&self, timeout: i32) -> Result<()> {
+        self.events()
+            .ok_or(Error::Unexpected("missing connection queue"))?
+            .wait_event(FI_CONNECTED, timeout)?;
+        Ok(())
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        local_addr(self.ep()?)
+    }
+
+    /// Insert a peer into this endpoint's address vector. Repeated inserts are idempotent.
+    pub fn add_peer(&mut self, peer: SocketAddr) -> Result<()> {
+        self.ep()?;
+        match &mut self.binding {
+            Binding::Datagram(av) => av.insert(peer),
+            Binding::Connected(_) => {
+                Err(Error::InvalidArgument("add_peer requires an RDM endpoint"))
+            }
+        }
     }
 
     pub fn domain(&self) -> &Domain {
@@ -201,6 +285,38 @@ impl Endpoint {
     /// Wait for local send completion, not for the peer to consume the message.
     pub fn send(&mut self, message: &[u8], timeout: Duration) -> Result<()> {
         self.transfer(message.to_vec(), Operation::Send(None), timeout)?;
+        Ok(())
+    }
+
+    pub fn send_to(&mut self, peer: SocketAddr, message: &[u8], timeout: Duration) -> Result<()> {
+        self.transfer(message.to_vec(), Operation::SendTo(peer), timeout)?;
+        Ok(())
+    }
+
+    pub fn send_tagged(&mut self, tag: u64, message: &[u8], timeout: Duration) -> Result<()> {
+        self.transfer(
+            message.to_vec(),
+            Operation::TaggedSend { peer: None, tag },
+            timeout,
+        )?;
+        Ok(())
+    }
+
+    pub fn send_tagged_to(
+        &mut self,
+        peer: SocketAddr,
+        tag: u64,
+        message: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        self.transfer(
+            message.to_vec(),
+            Operation::TaggedSend {
+                peer: Some(peer),
+                tag,
+            },
+            timeout,
+        )?;
         Ok(())
     }
 
@@ -224,13 +340,37 @@ impl Endpoint {
         dest: &mut [u8],
         timeout: Duration,
     ) -> Result<(usize, Option<CqData>)> {
-        let (buf, entry) = self.transfer(vec![0; dest.len()], Operation::Recv, timeout)?;
-        let (len, data) = receive_info(&entry);
-        if len > dest.len() {
+        let info = self.recv_from(dest, timeout)?;
+        Ok((info.len, info.cq_data))
+    }
+
+    pub fn recv_from(&mut self, dest: &mut [u8], timeout: Duration) -> Result<ReceiveInfo> {
+        self.receive(dest, Operation::Recv, timeout)
+    }
+
+    /// Match a tagged message, ignoring bits set in `ignore`. Returns its actual tag.
+    pub fn recv_tagged(
+        &mut self,
+        tag: u64,
+        ignore: u64,
+        dest: &mut [u8],
+        timeout: Duration,
+    ) -> Result<ReceiveInfo> {
+        self.receive(dest, Operation::TaggedRecv { tag, ignore }, timeout)
+    }
+
+    fn receive(
+        &mut self,
+        dest: &mut [u8],
+        op: Operation,
+        timeout: Duration,
+    ) -> Result<ReceiveInfo> {
+        let (buf, info) = self.transfer(vec![0; dest.len()], op, timeout)?;
+        if info.len > dest.len() {
             return Err(Error::Unexpected("oversized receive completion"));
         }
-        dest[..len].copy_from_slice(&buf.data[..len]);
-        Ok((len, data))
+        dest[..info.len].copy_from_slice(&buf.data[..info.len]);
+        Ok(info)
     }
 
     /// Wait for a WRITE notification. On receive-consuming transports the next
@@ -252,7 +392,7 @@ impl Endpoint {
             return Ok(data);
         }
         self.completions
-            .wait_completion(milliseconds(timeout)?)?
+            .wait_completion(milliseconds(timeout)?, None)?
             .unsolicited_write(&self.domain)?
             .ok_or(Error::Unexpected("expected unsolicited WRITE notification"))
     }
@@ -308,16 +448,37 @@ impl Endpoint {
         data: Vec<u8>,
         op: Operation,
         timeout: Duration,
-    ) -> Result<(Buffer, fi_cq_data_entry)> {
-        let timeout = milliseconds(timeout)?;
+    ) -> Result<(Buffer, ReceiveInfo)> {
+        milliseconds(timeout)?;
         let ep = self.ep()?.ptr();
-        op.validate(&self.domain)?;
+        let dest = op.validate(self)?;
         let direction = op.flag();
         let mut buffer = Buffer::new(&self.domain, data, direction)?;
-        // Reserve null for unsolicited notifications, even with only one post.
-        unsafe { buffer.post(ep, op, std::ptr::without_provenance_mut(1))? };
+        let deadline = Instant::now() + timeout;
+        loop {
+            // Reserve null for unsolicited notifications, even with only one post.
+            let posted = unsafe { buffer.post(ep, op, dest, std::ptr::without_provenance_mut(1)) };
+            match posted {
+                Err(Error::Fabric { code, .. })
+                    if self.addresses().is_some() && code == FI_EAGAIN as i32 =>
+                {
+                    // RxM establishes connections lazily and needs CQ progress before retry.
+                    if self.completions.read(self.addresses())?.is_some() {
+                        return Err(Error::Unexpected("completion before RDM admission"));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(Error::Timeout("RDM admission"));
+                    }
+                    std::thread::yield_now();
+                }
+                other => {
+                    other?;
+                    break;
+                }
+            }
+        }
         self.pending = Some(buffer);
-        match self.wait_posted(direction, timeout) {
+        match self.wait_posted(direction, deadline) {
             Ok(entry) => Ok((self.pending.take().unwrap(), entry)),
             Err(error) => {
                 if let Err(close) = self.retire() {
@@ -328,23 +489,30 @@ impl Endpoint {
         }
     }
 
-    fn wait_posted(&mut self, direction: u32, timeout: i32) -> Result<fi_cq_data_entry> {
-        let start = Instant::now();
-        let mut remaining = timeout;
+    fn wait_posted(&mut self, direction: u32, deadline: Instant) -> Result<ReceiveInfo> {
         loop {
-            let entry = self.completions.wait_completion(remaining)?;
+            let remaining = milliseconds(deadline.saturating_duration_since(Instant::now()))?;
+            let entry = match self
+                .completions
+                .wait_completion(remaining, self.addresses())
+            {
+                // A rendezvous protocol may wake for internal progress before user completion.
+                Err(Error::Timeout(_))
+                    if self.addresses().is_some() && Instant::now() < deadline =>
+                {
+                    continue;
+                }
+                result => result?,
+            };
             if let Some(data) = entry.unsolicited_write(&self.domain)? {
                 self.writes.push(data)?;
-                remaining = milliseconds(
-                    Duration::from_millis(timeout as u64).saturating_sub(start.elapsed()),
-                )?;
                 continue;
             }
             if entry.id != 1 {
                 return Err(Error::Unexpected("unknown synchronous operation ID"));
             }
             entry.validate(direction)?;
-            return entry.result;
+            return Ok(receive_info(&entry.result?, entry.source));
         }
     }
 
@@ -378,7 +546,16 @@ impl Drop for Endpoint {
 pub(crate) enum Operation {
     Atomic(crate::atomic::Atomic),
     Send(Option<u64>),
+    SendTo(SocketAddr),
+    TaggedSend {
+        peer: Option<SocketAddr>,
+        tag: u64,
+    },
     Recv,
+    TaggedRecv {
+        tag: u64,
+        ignore: u64,
+    },
     Read {
         addr: u64,
         key: u64,
@@ -411,24 +588,43 @@ impl Operation {
         })
     }
 
-    pub(crate) fn validate(self, domain: &Domain) -> Result<()> {
+    pub(crate) fn validate(self, endpoint: &Endpoint) -> Result<fi_addr_t> {
+        let domain = endpoint.domain();
         match self {
             Self::Atomic(_) if !domain.supports_atomics() => {
-                Err(Error::Unsupported("atomics not negotiated"))
+                return Err(Error::Unsupported("atomics not negotiated"));
+            }
+            Self::TaggedSend { .. } | Self::TaggedRecv { .. } if !domain.supports_tagged() => {
+                return Err(Error::Unsupported("tagged messaging not negotiated"));
             }
             Self::Send(Some(data))
             | Self::Write {
                 data: Some(data), ..
-            } => domain.check_data(data),
-            _ => Ok(()),
+            } => domain.check_data(data)?,
+            _ => {}
+        }
+        match self {
+            Self::SendTo(peer)
+            | Self::TaggedSend {
+                peer: Some(peer), ..
+            } => endpoint
+                .addresses()
+                .ok_or(Error::InvalidArgument(
+                    "destination requires an RDM endpoint",
+                ))?
+                .destination(peer),
+            Self::Send(_) | Self::TaggedSend { .. } if endpoint.addresses().is_some() => {
+                Err(Error::InvalidArgument("RDM send requires a destination"))
+            }
+            _ => Ok(FI_ADDR_UNSPEC),
         }
     }
 
     pub(crate) fn flag(self) -> u32 {
         match self {
             Self::Atomic(_) => FI_ATOMIC,
-            Self::Send(_) => FI_SEND,
-            Self::Recv => FI_RECV,
+            Self::Send(_) | Self::SendTo(_) | Self::TaggedSend { .. } => FI_SEND,
+            Self::Recv | Self::TaggedRecv { .. } => FI_RECV,
             Self::Read { .. } => FI_READ,
             Self::Write { .. } => FI_WRITE,
         }
@@ -487,6 +683,7 @@ impl Buffer {
         &mut self,
         ep: *mut fid_ep,
         op: Operation,
+        dest: fi_addr_t,
         context: *mut c_void,
     ) -> Result<()> {
         let ptr = self.data.as_mut_ptr().cast();
@@ -498,9 +695,16 @@ impl Buffer {
         unsafe {
             match op {
                 Operation::Atomic(atomic) => atomic.post(ep, &mut self.data, desc, context),
-                Operation::Send(None) => check(
-                    "fi_send",
-                    fi_send(ep, ptr, len, desc, FI_ADDR_UNSPEC, context) as i32,
+                Operation::Send(None) | Operation::SendTo(_) => {
+                    check("fi_send", fi_send(ep, ptr, len, desc, dest, context) as i32)
+                }
+                Operation::TaggedSend { tag, .. } => check(
+                    "fi_tsend",
+                    fi_tsend(ep, ptr, len, desc, dest, tag, context) as i32,
+                ),
+                Operation::TaggedRecv { tag, ignore } => check(
+                    "fi_trecv",
+                    fi_trecv(ep, ptr, len, desc, FI_ADDR_UNSPEC, tag, ignore, context) as i32,
                 ),
                 Operation::Send(Some(data)) => check(
                     "fi_senddata",

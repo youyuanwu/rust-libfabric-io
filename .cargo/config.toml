@@ -1,3 +1,5 @@
 [env]
 # libfabric 1.17 memhooks can race thread exit when opening a verbs domain.
 FI_MR_CACHE_MONITOR = "disabled"
+# RxM sizes its internal verbs CQ by this estimate. The default exceeds RXE limits.
+FI_UNIVERSE_SIZE = "8"

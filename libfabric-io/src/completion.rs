@@ -8,6 +8,7 @@ use libfabric_io_sys::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::poll_fn;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
@@ -22,6 +23,10 @@ pub struct Received {
     pub len: usize,
     /// `Write` means the receive was consumed without modifying its buffer.
     pub cq_data: Option<CqData>,
+    /// The actual tag of a tagged receive, including bits ignored for matching.
+    pub tag: Option<u64>,
+    /// Known source peer for reliable datagrams.
+    pub source: Option<SocketAddr>,
 }
 
 /// A posted operation. Dropping the ticket detaches the waiter, not the buffer.
@@ -114,6 +119,103 @@ impl Endpoint {
 }
 
 impl AsyncEndpoint {
+    /// Insert a peer into the endpoint's address vector synchronously.
+    pub fn add_peer(&self, peer: SocketAddr) -> Result<()> {
+        self.0
+            .state
+            .borrow_mut()
+            .as_mut()
+            .ok_or(Error::Closed)?
+            .endpoint
+            .add_peer(peer)
+    }
+
+    pub fn try_send_to(
+        &self,
+        peer: SocketAddr,
+        data: Vec<u8>,
+    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+        self.post(data, Operation::SendTo(peer), |done| done.buffer)
+    }
+
+    pub async fn send_to(&self, peer: SocketAddr, data: Vec<u8>) -> Result<Vec<u8>> {
+        self.submit(data, Operation::SendTo(peer), |done| done.buffer)
+            .await
+    }
+
+    pub fn try_send_tagged(
+        &self,
+        tag: u64,
+        data: Vec<u8>,
+    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+        self.post(data, Operation::TaggedSend { peer: None, tag }, |done| {
+            done.buffer
+        })
+    }
+
+    pub async fn send_tagged(&self, tag: u64, data: Vec<u8>) -> Result<Vec<u8>> {
+        self.submit(data, Operation::TaggedSend { peer: None, tag }, |done| {
+            done.buffer
+        })
+        .await
+    }
+
+    pub fn try_send_tagged_to(
+        &self,
+        peer: SocketAddr,
+        tag: u64,
+        data: Vec<u8>,
+    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+        self.post(
+            data,
+            Operation::TaggedSend {
+                peer: Some(peer),
+                tag,
+            },
+            |done| done.buffer,
+        )
+    }
+
+    pub async fn send_tagged_to(
+        &self,
+        peer: SocketAddr,
+        tag: u64,
+        data: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        self.submit(
+            data,
+            Operation::TaggedSend {
+                peer: Some(peer),
+                tag,
+            },
+            |done| done.buffer,
+        )
+        .await
+    }
+
+    pub fn try_recv_tagged(
+        &self,
+        tag: u64,
+        ignore: u64,
+        buffer: Vec<u8>,
+    ) -> std::result::Result<Submitted<Received>, TrySubmitError> {
+        self.post(
+            buffer,
+            Operation::TaggedRecv { tag, ignore },
+            std::convert::identity,
+        )
+    }
+
+    /// Match a tagged message, ignoring bits set in `ignore`.
+    pub async fn recv_tagged(&self, tag: u64, ignore: u64, buffer: Vec<u8>) -> Result<Received> {
+        self.submit(
+            buffer,
+            Operation::TaggedRecv { tag, ignore },
+            std::convert::identity,
+        )
+        .await
+    }
+
     /// Post now, returning the send allocation through its completion ticket.
     pub fn try_send(
         &self,
@@ -291,7 +393,7 @@ impl AsyncEndpoint {
     ) -> std::result::Result<Submitted<T>, TrySubmitError> {
         let mut guard = self.0.state.borrow_mut();
         let state = guard.as_mut().ok_or(Error::Closed)?;
-        op.validate(state.endpoint.domain())?;
+        let dest = op.validate(&state.endpoint)?;
         let direction = op.flag();
         let count = if direction == FI_RECV {
             state.pending.len() - state.transmits
@@ -325,7 +427,7 @@ impl AsyncEndpoint {
         let posted = unsafe {
             pending
                 .buffer
-                .post(ep, op, std::ptr::without_provenance_mut(id))
+                .post(ep, op, dest, std::ptr::without_provenance_mut(id))
         };
         if let Err(error) = posted {
             let pending = state
@@ -403,8 +505,16 @@ impl CompletionDriver {
                 let Some(state) = guard.as_mut() else {
                     return Poll::Ready(Ok(()));
                 };
-                let Some(entry) = state.endpoint.completions.read()? else {
-                    match state.endpoint.events.check_connection() {
+                let Some(entry) = state
+                    .endpoint
+                    .completions
+                    .read(state.endpoint.addresses())?
+                else {
+                    match state
+                        .endpoint
+                        .events()
+                        .map_or(Ok(()), |eq| eq.check_connection())
+                    {
                         // A peer can close immediately after the final transfer. Do not
                         // turn tickets already completed in this sweep into a driver error.
                         Err(Error::Closed) if state.pending.is_empty() => {
@@ -414,8 +524,10 @@ impl CompletionDriver {
                         result => result?,
                     }
                     let retry = self.0.retry.replace(false);
-                    // Manual-progress targets must also service peer RMA without local posts.
-                    let active = !state.pending.is_empty() || !state.endpoint.exports.is_empty();
+                    // Manual progress also drives incoming RMA and lazy RDM connections.
+                    let active = !state.pending.is_empty()
+                        || !state.endpoint.exports.is_empty()
+                        || state.endpoint.addresses().is_some();
                     let again = active && park(&state.endpoint, cx)?;
                     drop(guard);
                     if retry {
@@ -445,10 +557,11 @@ impl CompletionDriver {
                 drop(guard);
                 let result = entry.result.and_then(|msg| {
                     let buffer = pending.buffer.into_vec()?;
-                    let (len, cq_data) = if pending.direction == FI_RECV {
-                        receive_info(&msg)
+                    let info = receive_info(&msg, entry.source);
+                    let len = if pending.direction == FI_RECV {
+                        info.len
                     } else {
-                        (buffer.len(), None)
+                        buffer.len()
                     };
                     if len > buffer.len() {
                         return Err(Error::Unexpected("oversized receive completion"));
@@ -456,7 +569,9 @@ impl CompletionDriver {
                     Ok(Received {
                         buffer,
                         len,
-                        cq_data,
+                        cq_data: info.cq_data,
+                        tag: info.tag,
+                        source: info.source,
                     })
                 });
                 let _ = pending.done.send(result);
