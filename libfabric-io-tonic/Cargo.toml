@@ -1,0 +1,22 @@
+[package]
+name = "libfabric-io-tonic"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tonic gRPC over caller-driven libfabric byte streams"
+
+[dependencies]
+libfabric-io = { workspace = true, features = ["tokio"] }
+http = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1.54", features = ["io-util", "macros", "sync"] }
+tokio-stream = "0.1"
+tonic = { version = "0.14", default-features = false, features = ["server", "channel"] }
+tower-service = "0.3"
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "time"] }
+tonic = { version = "0.14", default-features = false, features = ["router"] }
+tonic-prost = "0.14"
+tracing = "0.1"

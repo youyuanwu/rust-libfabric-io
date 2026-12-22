@@ -91,13 +91,19 @@ impl Fabric {
 }
 
 fn local_addr<T>(handle: &Fid<T>) -> Result<SocketAddr> {
+    socket_addr("fi_getname", |addr, len| unsafe {
+        fi_getname(handle.fid(), addr, len)
+    })
+}
+
+fn socket_addr(
+    operation: &'static str,
+    query: impl FnOnce(*mut c_void, *mut usize) -> i32,
+) -> Result<SocketAddr> {
     let mut storage = SockAddrStorage::zeroed();
     let mut len = size_of_val(&storage);
     unsafe {
-        check(
-            "fi_getname",
-            fi_getname(handle.fid(), (&raw mut storage).cast(), &mut len),
-        )?;
+        check(operation, query((&raw mut storage).cast(), &mut len))?;
         if len > size_of_val(&storage) {
             return Err(Error::Unexpected("oversized socket address"));
         }
@@ -294,6 +300,17 @@ impl Endpoint {
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
         local_addr(self.ep()?)
+    }
+
+    /// Return the remote socket address of an established message endpoint.
+    pub fn peer_addr(&self) -> Result<SocketAddr> {
+        if self.addresses().is_some() {
+            return Err(Error::InvalidArgument("datagrams have no connected peer"));
+        }
+        let ep = self.ep()?.ptr();
+        socket_addr("fi_getpeer", |addr, len| unsafe {
+            fi_getpeer(ep, addr, len)
+        })
     }
 
     /// Insert a peer into this endpoint's address vector. Repeated inserts are idempotent.

@@ -5,6 +5,8 @@ An independent Rust workspace for [libfabric](https://github.com/ofiwg/libfabric
 and completion-based async messaging, byte streams, tagged transfers,
 reliable datagrams, RMA and 64-bit atomics over
 [libfabric-io-sys](libfabric-io-sys/), the raw C API.
+[libfabric-io-tonic](libfabric-io-tonic/) adapts the three byte streams
+for [tonic gRPC](#tonic-grpc).
 
 ## Build and test
 
@@ -237,6 +239,66 @@ physical adapters. TCP is rejected; use the credit ring there instead.
   a plain one-byte FIN (`0x01`). After both FINs the acceptor publishes
   `u32::MAX` at control offset four. The connector reads that READY word
   before disconnecting. EOF and local write shutdown do not wait for READY.
+
+## Tonic gRPC
+
+`libfabric-io-tonic` provides a Tower client connector and server incoming
+stream for tonic 0.14. It enables Tokio in `libfabric-io`; the core crate
+still builds without Tokio when used independently.
+
+Call `FabricStream::new(endpoint, protocol)` on the thread that owns a
+fresh connection. Use `Protocol::SendRecv`, `CreditRing` or `ReadRing` on
+both peers, with the discovery and provider requirements described above.
+Only the returned `FabricStream` can move between threads. Drive the
+`FabricDriver` on its owner thread with `run()` (busy) or `run_tokio()`
+(`connect_fd` / `accept_fd`). No adapter spawns a task or thread.
+
+- **Client:** `let (connector, mut requests) = FabricConnector::channel();`
+  Pass `connector` to tonic's `Endpoint::connect_with_connector` using a
+  numeric IP and explicit port, e.g. `http://[::1]:50051`. Service
+  `requests.recv().await` concurrently, including on reconnect. Each
+  request needs a fresh connection. Forward setup errors with `respond`
+  rather than dropping the request.
+- **Server:** `let (accepted, streams) = libfabric_io_tonic::incoming();`
+  Pass `streams` to `Server::serve_with_incoming` and hand off each stream
+  with `accepted.send(Ok(stream)).await?`. Drop all senders to stop admission.
+  Handlers can read `FabricConnectInfo` from request extensions for the
+  local and remote socket addresses.
+
+For example, this handles a single client request on a dedicated owner
+thread with a caller-supplied function that selects and connects a provider:
+
+```rust
+use libfabric_io::Endpoint;
+use libfabric_io_tonic::{ConnectRequest, FabricStream, Protocol};
+use std::{io, net::SocketAddr};
+
+async fn serve_request(
+    request: ConnectRequest,
+    connect_fd: impl FnOnce(SocketAddr) -> libfabric_io::Result<Endpoint>,
+) -> io::Result<()> {
+    let connection = connect_fd(request.address())
+        .and_then(|ep| FabricStream::new(ep, Protocol::SendRecv));
+    match connection {
+        Ok((stream, driver)) => {
+            request.respond(Ok(stream))?;
+            driver.run_tokio().await
+        }
+        Err(error) => request.respond(Err(error)),
+    }
+}
+```
+
+Connection setup is synchronous. Do not block a thread driving active
+connections in `accept` or `connect`. Keep each driver running through
+shutdown, check its result and bound waits with an application deadline.
+The adapter copies bytes through a bounded in-memory pipe (64 KiB per
+direction). Flush means admission to this pipe, not native completion;
+shutdown waits for local FIN. Dropping the driver before peer FIN reports
+an aborted read rather than clean EOF.
+
+The [gRPC integration tests](libfabric-io-tonic/tests/grpc.rs) run concurrent
+protobuf echoes on a multithreaded Tokio runtime over TCP and RXE.
 
 ## Tagged messages
 
