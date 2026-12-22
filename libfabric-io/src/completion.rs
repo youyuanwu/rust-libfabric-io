@@ -1,5 +1,5 @@
-use crate::endpoint::Buffer;
-use crate::{Endpoint, Error, Result};
+use crate::endpoint::{Buffer, Operation};
+use crate::{Endpoint, Error, ExportedRegion, RemoteAccess, RemoteRegion, Result};
 use event_listener::Event;
 use futures_channel::oneshot;
 use futures_util::task::AtomicWaker;
@@ -57,7 +57,7 @@ struct State {
     pending: HashMap<usize, Pending>,
     endpoint: Endpoint,
     next_id: usize,
-    sends: usize,
+    transmits: usize,
     depth: usize,
 }
 
@@ -82,7 +82,7 @@ impl Endpoint {
         self.max_depth
     }
 
-    /// Use independent send and receive budgets of `depth` operations each.
+    /// Use independent transmit (SEND, READ, WRITE) and receive budgets.
     pub fn into_async(self, depth: usize) -> Result<(AsyncEndpoint, CompletionDriver)> {
         self.ep()?;
         if depth == 0 || depth > self.max_depth {
@@ -95,7 +95,7 @@ impl Endpoint {
                 pending: HashMap::with_capacity(2 * depth),
                 endpoint: self,
                 next_id: 1,
-                sends: 0,
+                transmits: 0,
                 depth,
             })),
             progress: AtomicWaker::new(),
@@ -112,7 +112,7 @@ impl AsyncEndpoint {
         &self,
         data: Vec<u8>,
     ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
-        self.post(data, FI_SEND, |done| done.buffer)
+        self.post(data, Operation::Send, |done| done.buffer)
     }
 
     /// Post a receive for up to `buffer.len()` bytes.
@@ -120,27 +120,84 @@ impl AsyncEndpoint {
         &self,
         buffer: Vec<u8>,
     ) -> std::result::Result<Submitted<Received>, TrySubmitError> {
-        self.post(buffer, FI_RECV, std::convert::identity)
+        self.post(buffer, Operation::Recv, std::convert::identity)
     }
 
     /// Wait for admission and local send completion.
     pub async fn send(&self, data: Vec<u8>) -> Result<Vec<u8>> {
-        self.submit(data, FI_SEND, |done| done.buffer).await
+        self.submit(data, Operation::Send, |done| done.buffer).await
     }
 
     /// Wait for admission and one complete message.
     pub async fn recv(&self, buffer: Vec<u8>) -> Result<Received> {
-        self.submit(buffer, FI_RECV, std::convert::identity).await
+        self.submit(buffer, Operation::Recv, std::convert::identity)
+            .await
+    }
+
+    /// Register a dedicated target buffer until the entire connection retires.
+    pub fn export(&self, data: Vec<u8>, access: RemoteAccess) -> Result<ExportedRegion> {
+        let grant = self
+            .0
+            .state
+            .borrow_mut()
+            .as_mut()
+            .ok_or(Error::Closed)?
+            .endpoint
+            .export(data, access)?;
+        self.0.progress.wake();
+        Ok(grant)
+    }
+
+    pub fn try_read(
+        &self,
+        remote: RemoteRegion,
+        offset: usize,
+        buffer: Vec<u8>,
+    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+        let op = Operation::read(remote, offset, buffer.len())?;
+        self.post(buffer, op, |done| done.buffer)
+    }
+
+    pub fn try_write(
+        &self,
+        remote: RemoteRegion,
+        offset: usize,
+        data: Vec<u8>,
+    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+        let op = Operation::write(remote, offset, data.len())?;
+        self.post(data, op, |done| done.buffer)
+    }
+
+    /// Fill the entire buffer from a peer's published region.
+    pub async fn read(
+        &self,
+        remote: RemoteRegion,
+        offset: usize,
+        buffer: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let op = Operation::read(remote, offset, buffer.len())?;
+        self.submit(buffer, op, |done| done.buffer).await
+    }
+
+    /// Return the source buffer on local WRITE completion.
+    pub async fn write(
+        &self,
+        remote: RemoteRegion,
+        offset: usize,
+        data: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let op = Operation::write(remote, offset, data.len())?;
+        self.submit(data, op, |done| done.buffer).await
     }
 
     async fn submit<T>(
         &self,
         mut data: Vec<u8>,
-        direction: u32,
+        op: Operation,
         output: fn(Received) -> T,
     ) -> Result<T> {
         loop {
-            match self.post(data, direction, output) {
+            match self.post(data, op, output) {
                 Ok(ticket) => return ticket.await,
                 Err(TrySubmitError::Failed(error)) => return Err(error),
                 Err(TrySubmitError::WouldBlock(buffer)) => {
@@ -154,15 +211,16 @@ impl AsyncEndpoint {
     fn post<T>(
         &self,
         data: Vec<u8>,
-        direction: u32,
+        op: Operation,
         output: fn(Received) -> T,
     ) -> std::result::Result<Submitted<T>, TrySubmitError> {
         let mut guard = self.0.state.borrow_mut();
         let state = guard.as_mut().ok_or(Error::Closed)?;
-        let count = if direction == FI_SEND {
-            state.sends
+        let direction = op.flag();
+        let count = if direction == FI_RECV {
+            state.pending.len() - state.transmits
         } else {
-            state.pending.len() - state.sends
+            state.transmits
         };
         if count == state.depth {
             return Err(TrySubmitError::WouldBlock(data));
@@ -172,7 +230,7 @@ impl AsyncEndpoint {
             .checked_add(1)
             .ok_or(Error::Unexpected("operation ID exhausted"))?;
         let ep = state.endpoint.ep()?.ptr();
-        let buffer = Buffer::new(state.endpoint.domain(), data, direction, id as u64)?;
+        let buffer = Buffer::new(state.endpoint.domain(), data, direction)?;
         let (done, result) = oneshot::channel();
         state.pending.insert(
             id,
@@ -191,7 +249,7 @@ impl AsyncEndpoint {
         let posted = unsafe {
             pending
                 .buffer
-                .post(ep, direction, std::ptr::without_provenance_mut(id))
+                .post(ep, op, std::ptr::without_provenance_mut(id))
         };
         if let Err(error) = posted {
             let pending = state
@@ -206,7 +264,7 @@ impl AsyncEndpoint {
             }
             return Err(error.into());
         }
-        state.sends += usize::from(direction == FI_SEND);
+        state.transmits += usize::from(direction != FI_RECV);
         drop(guard);
         self.0.progress.wake();
         Ok(Submitted {
@@ -269,9 +327,19 @@ impl CompletionDriver {
                     return Poll::Ready(Ok(()));
                 };
                 let Some(entry) = state.endpoint.completions.read()? else {
-                    state.endpoint.events.check_connection()?;
+                    match state.endpoint.events.check_connection() {
+                        // A peer can close immediately after the final transfer. Do not
+                        // turn tickets already completed in this sweep into a driver error.
+                        Err(Error::Closed) if state.pending.is_empty() => {
+                            drop(guard);
+                            return Poll::Ready(self.0.close());
+                        }
+                        result => result?,
+                    }
                     let retry = self.0.retry.replace(false);
-                    let again = !state.pending.is_empty() && park(&state.endpoint, cx)?;
+                    // Manual-progress targets must also service peer RMA without local posts.
+                    let active = !state.pending.is_empty() || !state.endpoint.exports.is_empty();
+                    let again = active && park(&state.endpoint, cx)?;
                     drop(guard);
                     if retry {
                         self.0.capacity.notify(usize::MAX);
@@ -294,7 +362,7 @@ impl CompletionDriver {
                     .pending
                     .remove(&entry.id)
                     .expect("validated operation ID");
-                state.sends -= usize::from(pending.direction == FI_SEND);
+                state.transmits -= usize::from(pending.direction != FI_RECV);
                 drop(guard);
                 let result = entry.result.and_then(|msg| {
                     let buffer = pending.buffer.into_vec()?;

@@ -1,0 +1,190 @@
+use crate::endpoint::Buffer;
+use crate::{Endpoint, Error, Result};
+use libfabric_io_sys::*;
+use std::cell::Cell;
+use std::rc::Rc;
+
+/// Permissions granted to the other endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteAccess {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl RemoteAccess {
+    fn flags(self) -> u32 {
+        match self {
+            Self::Read => FI_REMOTE_READ,
+            Self::Write => FI_REMOTE_WRITE,
+            Self::ReadWrite => FI_REMOTE_READ | FI_REMOTE_WRITE,
+        }
+    }
+}
+
+/// Peer metadata, not a local pointer or a lifetime guarantee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteRegion {
+    address: u64,
+    key: u64,
+    capacity: usize,
+    access: RemoteAccess,
+}
+
+impl RemoteRegion {
+    pub fn new(address: u64, key: u64, capacity: usize, access: RemoteAccess) -> Result<Self> {
+        if capacity == 0 || address.checked_add(capacity as u64).is_none() {
+            return Err(Error::InvalidArgument("invalid remote address range"));
+        }
+        if key == FI_KEY_NOTAVAIL {
+            return Err(Error::InvalidArgument("unavailable remote key"));
+        }
+        Ok(Self {
+            address,
+            key,
+            capacity,
+            access,
+        })
+    }
+
+    pub fn address(self) -> u64 {
+        self.address
+    }
+    pub fn key(self) -> u64 {
+        self.key
+    }
+    pub fn capacity(self) -> usize {
+        self.capacity
+    }
+    pub fn access(self) -> RemoteAccess {
+        self.access
+    }
+
+    /// Big-endian address, key and byte capacity, then read/write permission bits.
+    pub fn to_bytes(self) -> [u8; 25] {
+        let mut bytes = [0; 25];
+        bytes[..8].copy_from_slice(&self.address.to_be_bytes());
+        bytes[8..16].copy_from_slice(&self.key.to_be_bytes());
+        bytes[16..24].copy_from_slice(&(self.capacity as u64).to_be_bytes());
+        bytes[24] = match self.access {
+            RemoteAccess::Read => 1,
+            RemoteAccess::Write => 2,
+            RemoteAccess::ReadWrite => 3,
+        };
+        bytes
+    }
+
+    pub fn from_bytes(bytes: [u8; 25]) -> Result<Self> {
+        let access = match bytes[24] {
+            1 => RemoteAccess::Read,
+            2 => RemoteAccess::Write,
+            3 => RemoteAccess::ReadWrite,
+            _ => return Err(Error::InvalidArgument("invalid remote permissions")),
+        };
+        let capacity = u64::from_be_bytes(bytes[16..24].try_into().unwrap());
+        Self::new(
+            u64::from_be_bytes(bytes[..8].try_into().unwrap()),
+            u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+            capacity
+                .try_into()
+                .map_err(|_| Error::InvalidArgument("remote region too large"))?,
+            access,
+        )
+    }
+
+    pub(crate) fn checked_addr(
+        self,
+        offset: usize,
+        len: usize,
+        access: RemoteAccess,
+    ) -> Result<u64> {
+        if self.access != RemoteAccess::ReadWrite && self.access != access {
+            return Err(Error::InvalidArgument("remote access not permitted"));
+        }
+        if len == 0 || offset > self.capacity || len > self.capacity - offset {
+            return Err(Error::InvalidArgument("invalid remote transfer range"));
+        }
+        Ok(self.address + offset as u64)
+    }
+}
+
+enum Reclaim {
+    Published,
+    Ready(Vec<u8>),
+    Closed,
+}
+
+/// Dropping this receipt does not revoke the grant. The endpoint owns the MR.
+pub struct ExportedRegion {
+    descriptor: RemoteRegion,
+    state: Rc<Cell<Reclaim>>,
+}
+
+impl ExportedRegion {
+    pub fn descriptor(&self) -> RemoteRegion {
+        self.descriptor
+    }
+
+    /// Recover the allocation once, only after local endpoint close and MR deregistration.
+    pub fn try_reclaim(&mut self) -> Result<Vec<u8>> {
+        match self.state.replace(Reclaim::Closed) {
+            Reclaim::Published => {
+                self.state.set(Reclaim::Published);
+                Err(Error::StillPublished)
+            }
+            Reclaim::Ready(bytes) => Ok(bytes),
+            Reclaim::Closed => Err(Error::Closed),
+        }
+    }
+}
+
+pub(crate) struct Export {
+    buffer: Buffer,
+    state: Rc<Cell<Reclaim>>,
+}
+
+impl Export {
+    pub(crate) fn retire(self, endpoint_closed: bool) -> Result<()> {
+        self.state.set(Reclaim::Closed);
+        if endpoint_closed {
+            self.state.set(Reclaim::Ready(self.buffer.into_vec()?));
+        } else {
+            // Inbound accesses may still be active. Keep the registration and allocation.
+            std::mem::forget(self.buffer);
+        }
+        Ok(())
+    }
+}
+
+impl Endpoint {
+    /// Register initialized bytes exclusively for the peer of this connection.
+    /// The application is responsible for communicating the descriptor.
+    pub fn export(&mut self, data: Vec<u8>, access: RemoteAccess) -> Result<ExportedRegion> {
+        self.ep()?;
+        if !self.domain().supports_rma() {
+            return Err(Error::Unsupported("RMA not negotiated"));
+        }
+        if !matches!(self.protocol, FI_PROTO_SOCK_TCP | FI_PROTO_RDMA_CM_IB_RC) {
+            return Err(Error::Unsupported(
+                "remote registration retirement for this transport",
+            ));
+        }
+        if data.is_empty() {
+            return Err(Error::InvalidArgument("empty export"));
+        }
+        let address = if self.domain().virtual_addresses() {
+            data.as_ptr().addr() as u64
+        } else {
+            0
+        };
+        let capacity = data.len();
+        let buffer = Buffer::new(self.domain(), data, access.flags())?;
+        let descriptor = RemoteRegion::new(address, buffer.key()?, capacity, access)?;
+        let state = Rc::new(Cell::new(Reclaim::Published));
+        self.exports.push(Export {
+            buffer,
+            state: state.clone(),
+        });
+        Ok(ExportedRegion { descriptor, state })
+    }
+}

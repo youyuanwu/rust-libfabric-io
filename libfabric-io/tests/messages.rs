@@ -1,4 +1,6 @@
-use libfabric_io::{CompletionDriver, Error, FabricInfo, Listener, Result, TrySubmitError};
+use libfabric_io::{
+    CompletionDriver, Error, FabricInfo, Listener, RemoteAccess, Result, TrySubmitError,
+};
 use std::ffi::CStr;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -65,6 +67,10 @@ fn ping_pong(mut listener: Listener, provider: &'static CStr) -> Result<()> {
     });
     let mut endpoint = listener.accept(WAIT)?;
     drop(listener);
+    assert!(matches!(
+        endpoint.export(vec![1], RemoteAccess::Read),
+        Err(Error::Unsupported(_))
+    ));
     eprintln!(
         "provider={provider:?} local_mr={}",
         endpoint.domain().requires_local_registration()

@@ -1,4 +1,4 @@
-//! Safe synchronous and completion-based async libfabric message endpoints.
+//! Safe synchronous and completion-based async libfabric message and RMA endpoints.
 //!
 //! Discover a [`FabricInfo`] for a local or remote address, select a provider,
 //! then open its [`Fabric`] and listen or connect. Handles are thread-local.
@@ -10,8 +10,10 @@ mod endpoint;
 mod error;
 mod fabric;
 mod queue;
+mod rma;
 
 pub use completion::{AsyncEndpoint, CompletionDriver, Received, Submitted, TrySubmitError};
 pub use endpoint::{Endpoint, Listener};
 pub use error::{Error, Result};
 pub use fabric::{Domain, Fabric, FabricInfo};
+pub use rma::{ExportedRegion, RemoteAccess, RemoteRegion};

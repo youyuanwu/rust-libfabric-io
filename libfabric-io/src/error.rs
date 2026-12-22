@@ -26,6 +26,8 @@ pub enum Error {
     Unexpected(&'static str),
     #[error("endpoint closed")]
     Closed,
+    #[error("remote access is still active; retire the endpoint before reclaiming")]
+    StillPublished,
 }
 
 impl Error {

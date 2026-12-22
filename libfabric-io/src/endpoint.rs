@@ -1,6 +1,7 @@
 use crate::error::{check, milliseconds};
 use crate::fabric::{Fid, Info};
-use crate::{Domain, Error, Fabric, Result};
+use crate::rma::Export;
+use crate::{Domain, Error, Fabric, RemoteAccess, RemoteRegion, Result};
 use libfabric_io_sys::*;
 use socket2::{SockAddr, SockAddrStorage};
 use std::ffi::c_void;
@@ -126,6 +127,8 @@ pub struct Endpoint {
     pub(crate) events: Fid<fid_eq>,
     pub(crate) completions: Fid<fid_cq>,
     pub(crate) max_depth: usize,
+    pub(crate) protocol: u32,
+    pub(crate) exports: Vec<Export>,
     domain: Domain,
 }
 
@@ -133,8 +136,12 @@ impl Endpoint {
     fn open(fabric: &Fabric, info: &Info, wait: fi_wait_obj) -> Result<Self> {
         let domain = fabric.domain_for(info)?;
         let events = Fid::events(fabric, wait)?;
-        let max_depth = unsafe {
+        let (max_depth, protocol) = unsafe {
             let info = info.0.as_ref();
+            let attr = info
+                .ep_attr
+                .as_ref()
+                .ok_or(Error::Unexpected("missing endpoint attributes"))?;
             let tx = info
                 .tx_attr
                 .as_ref()
@@ -144,7 +151,7 @@ impl Endpoint {
                 .as_ref()
                 .ok_or(Error::Unexpected("missing receive attributes"))?;
             // Bound the shared CQ reservation to 128 sends plus 128 receives.
-            tx.size.min(rx.size).min(128)
+            (tx.size.min(rx.size).min(128), attr.protocol)
         };
         let completions = Fid::completions(&domain, 2 * max_depth, wait)?;
         let ep = unsafe {
@@ -158,6 +165,8 @@ impl Endpoint {
             events,
             completions,
             max_depth,
+            protocol,
+            exports: Vec::new(),
             domain,
         })
     }
@@ -184,13 +193,13 @@ impl Endpoint {
 
     /// Wait for local send completion, not for the peer to consume the message.
     pub fn send(&mut self, message: &[u8], timeout: Duration) -> Result<()> {
-        self.transfer(message.to_vec(), FI_SEND, timeout)?;
+        self.transfer(message.to_vec(), Operation::Send, timeout)?;
         Ok(())
     }
 
     /// Receive one message. The destination is unchanged on error.
     pub fn recv(&mut self, dest: &mut [u8], timeout: Duration) -> Result<usize> {
-        let (buf, len) = self.transfer(vec![0; dest.len()], FI_RECV, timeout)?;
+        let (buf, len) = self.transfer(vec![0; dest.len()], Operation::Recv, timeout)?;
         if len > dest.len() {
             return Err(Error::Unexpected("oversized receive completion"));
         }
@@ -198,16 +207,49 @@ impl Endpoint {
         Ok(len)
     }
 
+    /// Read exactly `dest.len()` bytes without consuming a peer receive.
+    pub fn read(
+        &mut self,
+        remote: RemoteRegion,
+        offset: usize,
+        dest: &mut [u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        let op = Operation::read(remote, offset, dest.len())?;
+        let (buf, _) = self.transfer(vec![0; dest.len()], op, timeout)?;
+        dest.copy_from_slice(&buf.data);
+        Ok(())
+    }
+
+    /// Wait for local WRITE completion, not a notification or acknowledgment from the peer.
+    pub fn write(
+        &mut self,
+        remote: RemoteRegion,
+        offset: usize,
+        src: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        let op = Operation::write(remote, offset, src.len())?;
+        self.transfer(src.to_vec(), op, timeout)?;
+        Ok(())
+    }
+
+    /// Retire the endpoint and deregister its exported regions.
+    pub fn close(mut self) -> Result<()> {
+        self.retire()
+    }
+
     fn transfer(
         &mut self,
         data: Vec<u8>,
-        direction: u32,
+        op: Operation,
         timeout: Duration,
     ) -> Result<(Buffer, usize)> {
         let timeout = milliseconds(timeout)?;
         let ep = self.ep()?.ptr();
-        let mut buffer = Buffer::new(&self.domain, data, direction, 0)?;
-        unsafe { buffer.post(ep, direction, null_mut())? };
+        let direction = op.flag();
+        let mut buffer = Buffer::new(&self.domain, data, direction)?;
+        unsafe { buffer.post(ep, op, null_mut())? };
         self.pending = Some(buffer);
         match self.completions.wait_completion(direction, timeout) {
             Ok(len) => Ok((self.pending.take().unwrap(), len)),
@@ -222,12 +264,17 @@ impl Endpoint {
 
     pub(crate) fn retire(&mut self) -> Result<()> {
         if let Some(ep) = self.ep.take() {
-            if let Err(error) = ep.close() {
+            let mut result = ep.close();
+            let closed = result.is_ok();
+            if !closed {
                 // A failed close does not prove the provider stopped accessing memory.
                 std::mem::forget(self.pending.take());
-                return Err(error);
             }
             self.pending = None;
+            for export in self.exports.drain(..) {
+                result = result.and(export.retire(closed));
+            }
+            return result;
         }
         Ok(())
     }
@@ -241,26 +288,59 @@ impl Drop for Endpoint {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Operation {
+    Send,
+    Recv,
+    Read { addr: u64, key: u64 },
+    Write { addr: u64, key: u64 },
+}
+
+impl Operation {
+    pub(crate) fn read(remote: RemoteRegion, offset: usize, len: usize) -> Result<Self> {
+        Ok(Self::Read {
+            addr: remote.checked_addr(offset, len, RemoteAccess::Read)?,
+            key: remote.key(),
+        })
+    }
+
+    pub(crate) fn write(remote: RemoteRegion, offset: usize, len: usize) -> Result<Self> {
+        Ok(Self::Write {
+            addr: remote.checked_addr(offset, len, RemoteAccess::Write)?,
+            key: remote.key(),
+        })
+    }
+
+    pub(crate) fn flag(self) -> u32 {
+        match self {
+            Self::Send => FI_SEND,
+            Self::Recv => FI_RECV,
+            Self::Read { .. } => FI_READ,
+            Self::Write { .. } => FI_WRITE,
+        }
+    }
+}
+
 pub(crate) struct Buffer {
     data: Vec<u8>,
     mr: Option<Fid<fid_mr>>,
 }
 
 impl Buffer {
-    pub(crate) fn new(
-        domain: &Domain,
-        mut data: Vec<u8>,
-        direction: u32,
-        key: u64,
-    ) -> Result<Self> {
-        let mr = if domain.requires_local_registration() && !data.is_empty() {
+    pub(crate) fn new(domain: &Domain, mut data: Vec<u8>, access: u32) -> Result<Self> {
+        let remote = access & (FI_REMOTE_READ | FI_REMOTE_WRITE) != 0;
+        if (remote || matches!(access, FI_READ | FI_WRITE)) && !domain.supports_rma() {
+            return Err(Error::Unsupported("RMA not negotiated"));
+        }
+        let mr = if remote || (domain.requires_local_registration() && !data.is_empty()) {
+            let key = domain.registration_key()?;
             Some(unsafe {
                 Fid::open("fi_mr_reg", |out| {
                     fi_mr_reg(
                         domain.raw.ptr(),
                         data.as_mut_ptr().cast(),
                         data.len(),
-                        u64::from(direction),
+                        u64::from(access),
                         0,
                         key,
                         0,
@@ -275,11 +355,19 @@ impl Buffer {
         Ok(Self { data, mr })
     }
 
+    pub(crate) fn key(&self) -> Result<u64> {
+        let mr = self
+            .mr
+            .as_ref()
+            .ok_or(Error::Unexpected("missing remote registration"))?;
+        Ok(unsafe { fi_mr_key(mr.ptr()) })
+    }
+
     /// The endpoint, buffer and registration must remain live until completion or successful close.
     pub(crate) unsafe fn post(
         &mut self,
         ep: *mut fid_ep,
-        direction: u32,
+        op: Operation,
         context: *mut c_void,
     ) -> Result<()> {
         let ptr = self.data.as_mut_ptr().cast();
@@ -289,16 +377,23 @@ impl Buffer {
             .as_ref()
             .map_or(null_mut(), |mr| unsafe { fi_mr_desc(mr.ptr()) });
         unsafe {
-            if direction == FI_SEND {
-                check(
+            match op {
+                Operation::Send => check(
                     "fi_send",
                     fi_send(ep, ptr, len, desc, FI_ADDR_UNSPEC, context) as i32,
-                )
-            } else {
-                check(
+                ),
+                Operation::Recv => check(
                     "fi_recv",
                     fi_recv(ep, ptr, len, desc, FI_ADDR_UNSPEC, context) as i32,
-                )
+                ),
+                Operation::Read { addr, key } => check(
+                    "fi_read",
+                    fi_read(ep, ptr, len, desc, FI_ADDR_UNSPEC, addr, key, context) as i32,
+                ),
+                Operation::Write { addr, key } => check(
+                    "fi_write",
+                    fi_write(ep, ptr, len, desc, FI_ADDR_UNSPEC, addr, key, context) as i32,
+                ),
             }
         }
     }

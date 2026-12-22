@@ -2,7 +2,7 @@
 
 An independent Rust workspace for [libfabric](https://github.com/ofiwg/libfabric)
 (OpenFabrics Interfaces). [libfabric-io](libfabric-io/) provides safe synchronous
-and completion-based async message endpoints over
+and completion-based async message and RMA operations over
 [libfabric-io-sys](libfabric-io-sys/), the raw C API.
 
 ## Build and test
@@ -82,7 +82,7 @@ async fn exchange(endpoint: Endpoint) -> Result<Vec<u8>> {
   operations are pending. `driver.run_tokio()` uses `fi_trywait` and the
   provider's event and completion FDs. Use an I/O-enabled Tokio runtime;
   the example also needs Tokio's `macros` feature.
-- `depth` is a separate budget for each direction, up to
+- `depth` is a separate budget for transmits (SEND, READ, WRITE) and receives, up to
   `endpoint.max_async_depth()`. `send` and `recv` wait for admission and
   completion. `try_send` and `try_recv` post immediately and return a
   `Submitted` ticket or `TrySubmitError::WouldBlock` with the unposted buffer.
@@ -91,6 +91,42 @@ async fn exchange(endpoint: Endpoint) -> Result<Vec<u8>> {
   still consume a message. Use `abort()` to retire the entire connection.
 - The driver stops after the last handle and ticket are dropped. Dropping the
   driver closes the endpoint and wakes outstanding waiters with `Error::Closed`.
+
+## Remote memory access
+
+Use `FabricInfo::for_listen_rma` and `FabricInfo::for_connect_rma` on the
+two peers, or `local_ipv4_rma()` to enumerate local interfaces. These queries
+require `FI_EP_MSG`, messaging and bidirectional RMA. Ordinary message
+queries do not enable remote access.
+
+1. The target calls `ep.export(bytes, RemoteAccess::ReadWrite)?` with a
+   nonempty `Vec<u8>`. Use `Read` or `Write` to grant only one permission.
+2. Send `grant.descriptor().to_bytes()` to the peer through the application
+   protocol. The 25 bytes contain a big-endian address, key and byte length
+   (eight bytes each), then a permission byte (read = 1, write = 2).
+   Protect the descriptor like a capability; it is not authenticated.
+3. The initiator calls `RemoteRegion::from_bytes` and supplies a byte offset
+   to `read` or `write`. Both check the advertised bounds and permissions.
+   A READ fills exactly the requested buffer; a WRITE completion releases
+   the source buffer but is not an application acknowledgment. No peer
+   receive is consumed. The async API also provides `try_read` and `try_write`.
+4. Retire the connection with `Endpoint::close` or `AsyncEndpoint::abort`
+   before calling `grant.try_reclaim()`. A peer acknowledgment alone cannot
+   release the allocation. Dropping the receipt leaves the registration live
+   until connection retirement.
+
+Each endpoint has a dedicated domain. Export uses a zero-based offset or
+the allocation's virtual address according to `FI_MR_VIRT_ADDR`, and obtains
+the actual key from the registration. Export is limited to TCP and RDMA CM
+InfiniBand RC protocols. It relies on successful endpoint close stopping
+inbound operations and successful MR deregistration ending access to storage.
+The library retains the allocation on either failure and exposes no Rust
+payload references while it is published.
+
+Keep driving progress on the target. For synchronous endpoints, a pending
+receive for a protocol acknowledgment can do this. The async driver services
+exports even without local operations. See the [TCP and RXE tests](libfabric-io/tests/rma.rs)
+for complete exchanges.
 
 ## Bindings
 

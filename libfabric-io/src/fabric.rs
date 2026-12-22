@@ -2,11 +2,15 @@ use crate::error::check;
 use crate::{Error, Result};
 use libfabric_io_sys::*;
 use socket2::{SockAddr, SockAddrStorage};
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::net::SocketAddr;
 use std::ptr::{NonNull, null, null_mut};
 use std::rc::Rc;
+
+const RMA_CAPS: u64 = (FI_RMA | FI_READ | FI_WRITE | FI_REMOTE_READ | FI_REMOTE_WRITE) as u64;
+const MR_MODES: u32 = FI_MR_LOCAL | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED | FI_MR_PROV_KEY;
 
 pub(crate) struct Fid<T>(NonNull<T>);
 
@@ -55,33 +59,49 @@ impl Drop for Info {
 pub struct FabricInfo {
     pub(crate) raw: Info,
     pub(crate) source: bool,
+    rma: bool,
 }
 
 impl FabricInfo {
     /// Enumerate local IPv4 interfaces without requesting a specific bind address.
     pub fn local_ipv4() -> Result<Vec<Self>> {
-        Self::discover(None, true)
+        Self::discover(None, true, false)
     }
 
     pub fn for_listen(addr: SocketAddr) -> Result<Vec<Self>> {
-        Self::discover(Some(addr), true)
+        Self::discover(Some(addr), true, false)
     }
 
     pub fn for_connect(addr: SocketAddr) -> Result<Vec<Self>> {
-        Self::discover(Some(addr), false)
+        Self::discover(Some(addr), false, false)
     }
 
-    fn discover(addr: Option<SocketAddr>, source: bool) -> Result<Vec<Self>> {
+    /// Enumerate local message providers with bidirectional RMA.
+    pub fn local_ipv4_rma() -> Result<Vec<Self>> {
+        Self::discover(None, true, true)
+    }
+
+    /// Require both message and RMA operations on the listener.
+    pub fn for_listen_rma(addr: SocketAddr) -> Result<Vec<Self>> {
+        Self::discover(Some(addr), true, true)
+    }
+
+    /// Require both message and RMA operations on the connecting endpoint.
+    pub fn for_connect_rma(addr: SocketAddr) -> Result<Vec<Self>> {
+        Self::discover(Some(addr), false, true)
+    }
+
+    fn discover(addr: Option<SocketAddr>, source: bool, rma: bool) -> Result<Vec<Self>> {
         let mut ep_attr = fi_ep_attr {
             type_: FI_EP_MSG,
             ..Default::default()
         };
         let mut domain_attr = fi_domain_attr {
-            mr_mode: (FI_MR_LOCAL | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED | FI_MR_PROV_KEY) as i32,
+            mr_mode: MR_MODES as i32,
             ..Default::default()
         };
         let mut hints = fi_info {
-            caps: u64::from(FI_MSG | FI_SEND | FI_RECV),
+            caps: u64::from(FI_MSG | FI_SEND | FI_RECV) | if rma { RMA_CAPS } else { 0 },
             mode: FI_RX_CQ_DATA,
             addr_format: if matches!(addr, Some(SocketAddr::V6(_))) {
                 FI_SOCKADDR_IN6
@@ -135,7 +155,10 @@ impl FabricInfo {
             } {
                 return Err(Error::Unexpected("missing provider or domain name"));
             }
-            let selection = Self { raw, source };
+            if rma && info.caps & RMA_CAPS != RMA_CAPS {
+                continue;
+            }
+            let selection = Self { raw, source, rma };
             // Some providers substitute a device address for a loopback request.
             if let Some(requested) = addr
                 && selection.address()? != requested
@@ -214,12 +237,18 @@ impl Fabric {
             if (*ptr).mode & !(FI_RX_CQ_DATA | FI_LOCAL_MR) != 0 || mr_mode & FI_MR_ENDPOINT != 0 {
                 return Err(Error::Unsupported("endpoint mode or endpoint-bound memory"));
             }
+            if self.info.rma && ((*ptr).caps & RMA_CAPS != RMA_CAPS || mr_mode & !MR_MODES != 0) {
+                return Err(Error::Unsupported("RMA capabilities or registration mode"));
+            }
             let raw = Fid::open("fi_domain", |out| {
                 fi_domain(self.raw.ptr(), ptr, out, null_mut())
             })?;
             Ok(Domain {
                 raw,
                 local_mr: mr_mode & FI_MR_LOCAL != 0 || (*ptr).mode & FI_LOCAL_MR != 0,
+                rma: self.info.rma,
+                mr_mode,
+                next_key: Cell::new(1),
                 _fabric: Rc::clone(&self.raw),
             })
         }
@@ -230,6 +259,9 @@ impl Fabric {
 pub struct Domain {
     pub(crate) raw: Fid<fid_domain>,
     local_mr: bool,
+    rma: bool,
+    mr_mode: u32,
+    next_key: Cell<u64>,
     _fabric: Rc<Fid<fid_fabric>>,
 }
 
@@ -241,5 +273,26 @@ impl Domain {
 
     pub fn requires_local_registration(&self) -> bool {
         self.local_mr
+    }
+
+    pub fn supports_rma(&self) -> bool {
+        self.rma
+    }
+
+    pub(crate) fn virtual_addresses(&self) -> bool {
+        self.mr_mode & FI_MR_VIRT_ADDR != 0
+    }
+
+    pub(crate) fn registration_key(&self) -> Result<u64> {
+        if self.mr_mode & FI_MR_PROV_KEY != 0 {
+            return Ok(0);
+        }
+        // Local transfers and long-lived exports share the same domain key space.
+        let key = self.next_key.get();
+        self.next_key.set(
+            key.checked_add(1)
+                .ok_or(Error::Unexpected("MR key space exhausted"))?,
+        );
+        Ok(key)
     }
 }
