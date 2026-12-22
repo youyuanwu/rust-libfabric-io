@@ -4,7 +4,7 @@ version = "0.0.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Safe synchronous and completion-based async message endpoints for libfabric"
+description = "Safe synchronous and async libfabric endpoints and byte streams"
 
 [features]
 tokio = ["dep:tokio"]
@@ -13,6 +13,7 @@ tokio = ["dep:tokio"]
 libfabric-io-sys.workspace = true
 event-listener = "5"
 futures-channel = "0.3"
+futures-io = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 socket2 = "0.6"
 thiserror = "2"
@@ -20,4 +21,5 @@ tokio = { version = "1.54", features = ["net", "rt"], optional = true }
 tracing = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1.54", features = ["macros", "rt", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["io"] }
+tokio = { version = "1.54", features = ["io-util", "macros", "rt", "time"] }

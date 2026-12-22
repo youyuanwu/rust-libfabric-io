@@ -3,6 +3,7 @@ use crate::fabric::{Fid, Info};
 use crate::queue::{CqData, ReceiveInfo, WriteQueue, receive_info};
 use crate::rdm::AddressVector;
 use crate::rma::Export;
+use crate::stream::{FRAME_SIZE, Role};
 use crate::{Domain, Error, Fabric, RemoteAccess, RemoteRegion, Result};
 use libfabric_io_sys::*;
 use socket2::{SockAddr, SockAddrStorage};
@@ -160,6 +161,7 @@ pub struct Endpoint {
     pub(crate) completions: Fid<fid_cq>,
     pub(crate) max_depth: usize,
     pub(crate) protocol: u32,
+    pub(crate) stream_role: Option<Role>,
     pub(crate) exports: Vec<Export>,
     pub(crate) writes: WriteQueue,
     domain: Domain,
@@ -173,7 +175,7 @@ impl Endpoint {
         } else {
             Binding::Connected(Fid::events(fabric, wait)?)
         };
-        let (max_depth, protocol) = unsafe {
+        let (max_depth, protocol, stream_role) = unsafe {
             let info = info.0.as_ref();
             let attr = info
                 .ep_attr
@@ -187,8 +189,20 @@ impl Endpoint {
                 .rx_attr
                 .as_ref()
                 .ok_or(Error::Unexpected("missing receive attributes"))?;
+            let stream_role = if attr.type_ == FI_EP_MSG
+                && attr.max_msg_size >= FRAME_SIZE
+                && tx.msg_order & rx.msg_order & u64::from(FI_ORDER_SAS) != 0
+            {
+                Some(if fabric.info.source {
+                    Role::Acceptor
+                } else {
+                    Role::Connector
+                })
+            } else {
+                None
+            };
             // Bound the shared CQ reservation to 128 sends plus 128 receives.
-            (tx.size.min(rx.size).min(128), attr.protocol)
+            (tx.size.min(rx.size).min(128), attr.protocol, stream_role)
         };
         let completions = Fid::completions(&domain, 2 * max_depth, wait)?;
         let ep = unsafe {
@@ -203,6 +217,7 @@ impl Endpoint {
             completions,
             max_depth,
             protocol,
+            stream_role,
             exports: Vec::new(),
             writes: WriteQueue::default(),
             domain,

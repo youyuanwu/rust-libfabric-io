@@ -2,8 +2,8 @@
 
 An independent Rust workspace for [libfabric](https://github.com/ofiwg/libfabric)
 (OpenFabrics Interfaces). [libfabric-io](libfabric-io/) provides safe synchronous
-and completion-based async messaging, tagged transfers, reliable datagrams,
-RMA and 64-bit atomics over
+and completion-based async messaging, byte streams, tagged transfers,
+reliable datagrams, RMA and 64-bit atomics over
 [libfabric-io-sys](libfabric-io-sys/), the raw C API.
 
 ## Build and test
@@ -105,6 +105,60 @@ async fn exchange(endpoint: Endpoint) -> Result<Vec<u8>> {
   still consume a message. Use `abort()` to retire the entire connection.
 - The driver stops after the last handle and ticket are dropped. Dropping the
   driver closes the endpoint and wakes outstanding waiters with `Error::Closed`.
+
+## SEND/RECV byte streams
+
+Call `into_stream()` on each newly connected `FI_EP_MSG` endpoint. It
+requires ordered SENDs, support for 64 KiB messages and no published regions.
+It returns a `SendRecvStream` and a `SendRecvDriver`. Drive them concurrently
+on the same thread. This driver handles both the byte protocol and native
+completion queues; do not create a separate completion driver.
+
+The stream implements `futures_io::AsyncRead` and `AsyncWrite`, including
+vectored writes. The `tokio` feature adds Tokio's I/O traits and FD waits.
+For example, with a connection from `connect_fd` and Tokio's `io-util`,
+`macros` and `time` features:
+
+```rust
+use libfabric_io::Endpoint;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+async fn request(endpoint: Endpoint) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let (mut stream, driver) = endpoint.into_stream()?;
+    let io = async move {
+        stream.write_all(b"hello").await?;
+        stream.shutdown().await?;
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await?;
+        std::io::Result::Ok(reply)
+    };
+    let (reply, progress) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(io, driver.run_tokio())
+    }).await?;
+    progress?;
+    Ok(reply?)
+}
+```
+
+The server can read until EOF before writing its reply. Use `driver.run()`
+for runtime-independent busy polling. Both modes bound buffering to one
+outgoing message and eight incoming messages. Writes may accept a prefix;
+reads preserve unread bytes across calls. Keep reading while writing large
+requests in both directions to avoid exhausting the receive windows.
+
+- `flush()` waits for accepted data to complete locally, not for peer reads.
+- Tokio `shutdown()` or futures `close()` seals writes on the first poll,
+  drains accepted bytes and sends FIN. It does not wait for the peer's FIN.
+- Dropping the stream requests graceful shutdown and discards unread data.
+  Keep driving the connection. `stream.abort()` or dropping an unfinished
+  driver stops the exchange instead. Bound the wait for an unresponsive peer.
+- The wire uses plain SENDs, without a length prefix. An empty SEND is FIN;
+  applications writing an empty slice send nothing. After both FINs the
+  acceptor sends one byte `0x02` (DRAINED), then the connector disconnects.
+  A disconnect without FIN is an error, not EOF.
+
+See the [stream tests](libfabric-io/tests/stream.rs) for TCP and RXE examples.
 
 ## Tagged messages
 

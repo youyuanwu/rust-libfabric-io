@@ -154,12 +154,10 @@ impl FabricInfo {
             },
             ep_attr: &raw mut ep_attr,
             domain_attr: &raw mut domain_attr,
+            // Omitted hints can leave FI_INJECT enabled even for large, registered sends.
+            tx_attr: &raw mut tx_attr,
             ..Default::default()
         };
-        // Omitted TX hints can retain FI_INJECT, which excludes fetch and compare.
-        if extra_caps == ATOMIC_CAPS || tagged {
-            hints.tx_attr = &raw mut tx_attr;
-        }
         let address = addr.map(SockAddr::from);
         if let Some(address) = &address {
             let ptr = address.as_ptr().cast_mut().cast();

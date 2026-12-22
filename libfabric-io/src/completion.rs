@@ -76,6 +76,7 @@ struct Shared {
     progress: AtomicWaker,
     capacity: Event,
     retry: Cell<bool>,
+    watch_disconnect: Cell<bool>,
 }
 
 /// Cloneable, thread-local direct submission handle.
@@ -113,6 +114,7 @@ impl Endpoint {
             progress: AtomicWaker::new(),
             capacity: Event::new(),
             retry: Cell::new(false),
+            watch_disconnect: Cell::new(false),
         });
         Ok((AsyncEndpoint(shared.clone()), CompletionDriver(shared)))
     }
@@ -456,6 +458,21 @@ impl AsyncEndpoint {
     pub fn abort(&self) -> Result<()> {
         self.0.close()
     }
+
+    pub(crate) fn watch_disconnect(&self) {
+        self.0.watch_disconnect.set(true);
+        self.0.progress.wake();
+    }
+
+    pub(crate) fn disconnect(&self) -> Result<()> {
+        {
+            let guard = self.0.state.borrow();
+            let state = guard.as_ref().ok_or(Error::Closed)?;
+            let ep = state.endpoint.ep()?.ptr();
+            crate::error::check("fi_shutdown", unsafe { fi_shutdown(ep, 0) })?;
+        }
+        self.0.close()
+    }
 }
 
 impl Drop for AsyncEndpoint {
@@ -527,7 +544,8 @@ impl CompletionDriver {
                     // Manual progress also drives incoming RMA and lazy RDM connections.
                     let active = !state.pending.is_empty()
                         || !state.endpoint.exports.is_empty()
-                        || state.endpoint.addresses().is_some();
+                        || state.endpoint.addresses().is_some()
+                        || self.0.watch_disconnect.get();
                     let again = active && park(&state.endpoint, cx)?;
                     drop(guard);
                     if retry {
