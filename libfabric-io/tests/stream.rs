@@ -1,0 +1,620 @@
+use futures_util::FutureExt;
+use futures_util::io::{AsyncReadExt, AsyncWriteExt};
+use libfabric_io::{
+    ByteStream, Endpoint, Error, FabricInfo, RemoteAccess, RemoteRegion, StreamDriver,
+};
+use std::ffi::CStr;
+use std::io::{ErrorKind, IoSlice};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+type Result = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+const WAIT: Duration = Duration::from_secs(5);
+
+fn run(work: impl Future<Output = Result>) -> Result {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async { tokio::time::timeout(WAIT, work).await? })
+}
+
+fn pair(
+    provider: &'static CStr,
+    fd: bool,
+    client: impl AsyncFnOnce(Endpoint) -> Result + Send,
+    server: impl AsyncFnOnce(Endpoint) -> Result,
+) -> Result {
+    endpoints(provider, fd, false, client, server)
+}
+
+fn ring_pair(
+    provider: &'static CStr,
+    fd: bool,
+    client: impl AsyncFnOnce(Endpoint) -> Result + Send,
+    server: impl AsyncFnOnce(Endpoint) -> Result,
+) -> Result {
+    endpoints(provider, fd, true, client, server)
+}
+
+fn endpoints(
+    provider: &'static CStr,
+    fd: bool,
+    rma: bool,
+    client: impl AsyncFnOnce(Endpoint) -> Result + Send,
+    server: impl AsyncFnOnce(Endpoint) -> Result,
+) -> Result {
+    let info = if provider == c"verbs" {
+        let local = if rma {
+            FabricInfo::local_ipv4_rma
+        } else {
+            FabricInfo::local_ipv4
+        };
+        let Some(info) = local()?.into_iter().find(|info| {
+            info.provider_name() == provider && info.domain_name().to_bytes().starts_with(b"rxe")
+        }) else {
+            tracing::warn!("SKIPPED: stream test requires a local RXE verbs provider");
+            return Ok(());
+        };
+        info
+    } else {
+        let listen = if rma {
+            FabricInfo::for_listen_rma
+        } else {
+            FabricInfo::for_listen
+        };
+        listen(SocketAddr::from(([127, 0, 0, 1], 0)))?
+            .into_iter()
+            .find(|info| info.provider_name() == provider)
+            .expect("TCP loopback")
+    };
+    let mut listener = info.open()?.listen()?;
+    let addr = listener.local_addr()?;
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(move || -> Result {
+            let connect = if rma {
+                FabricInfo::for_connect_rma
+            } else {
+                FabricInfo::for_connect
+            };
+            let fabric = connect(addr)?
+                .into_iter()
+                .find(|info| info.provider_name() == provider)
+                .expect("matching provider")
+                .open()?;
+            let ep = if fd {
+                fabric.connect_fd(WAIT)?
+            } else {
+                fabric.connect(WAIT)?
+            };
+            run(client(ep))
+        });
+        let ep = if fd {
+            listener.accept_fd(WAIT)?
+        } else {
+            listener.accept(WAIT)?
+        };
+        let result = run(server(ep));
+        let client_result = peer.join().unwrap();
+        result?;
+        client_result
+    })
+}
+
+fn stream(ep: Endpoint) -> libfabric_io::Result<(ByteStream, StreamDriver)> {
+    if ep.domain().supports_rma() {
+        ep.into_credit_ring()
+    } else {
+        ep.into_stream()
+    }
+}
+
+async fn request(ep: Endpoint) -> Result {
+    let (mut stream, driver) = stream(ep)?;
+    let io = async move {
+        assert_eq!(stream.read(&mut []).await?, 0);
+        assert_eq!(stream.write(&[]).await?, 0);
+        stream.write_all(&[2]).await?;
+        // The first write owns the only send slot until the driver runs.
+        assert!(stream.write(b"cancelled").now_or_never().is_none());
+        assert!(stream.flush().now_or_never().is_none());
+        let parts = [
+            IoSlice::new(b"hello"),
+            IoSlice::new(b""),
+            IoSlice::new(b" world"),
+        ];
+        assert_eq!(stream.write_vectored(&parts).await?, 11);
+        stream.write_all(&vec![37; 150_000]).await?;
+        stream.flush().await?;
+        assert!(stream.close().now_or_never().is_none());
+        assert_eq!(
+            stream.write(b"sealed").await.unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        stream.close().await?;
+        stream.close().await?;
+        assert_eq!(
+            stream.write(b"late").await.unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        let mut reply = [0; 2];
+        stream.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"re");
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await?;
+        assert_eq!(rest, b"ply");
+        assert_eq!(stream.read(&mut reply).await?, 0);
+        Result::Ok(())
+    };
+    let (io, progress) = tokio::join!(io, driver.run());
+    progress?;
+    io
+}
+
+async fn respond(ep: Endpoint) -> Result {
+    let (mut stream, driver) = stream(ep)?;
+    let io = async move {
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).await?;
+        assert_eq!(&data[..12], b"\x02hello world");
+        assert_eq!(data.len(), 150_012);
+        assert!(data[12..].iter().all(|&byte| byte == 37));
+        stream.write_all(b"reply").await?;
+        // Releasing the handle still drains accepted bytes and completes the close.
+        drop(stream);
+        Result::Ok(())
+    };
+    let (io, progress) = tokio::join!(io, driver.run());
+    progress?;
+    io
+}
+
+#[test]
+fn tcp_half_close_and_partial_reads() -> Result {
+    pair(c"tcp", false, request, respond)
+}
+
+#[test]
+fn verbs_half_close_and_partial_reads() -> Result {
+    pair(c"verbs", false, request, respond)
+}
+
+#[test]
+fn tcp_credit_half_close() -> Result {
+    ring_pair(c"tcp", false, request, respond)
+}
+
+#[test]
+fn verbs_credit_half_close() -> Result {
+    ring_pair(c"verbs", false, request, respond)
+}
+
+fn credit_window(provider: &'static CStr) -> Result {
+    let (resume, wait) = futures_channel::oneshot::channel();
+    ring_pair(
+        provider,
+        false,
+        async move |ep| {
+            let (mut stream, driver) = ep.into_credit_ring()?;
+            let io = async move {
+                for i in 0..8 {
+                    stream.write_all(&[i; 33]).await?;
+                }
+                stream.flush().await?;
+                stream.write_all(&[8; 33]).await?;
+                let mut ack = [0];
+                stream.read_exact(&mut ack).await?;
+                assert_eq!(ack, [1]);
+                // Keep driving both endpoints. Reading one byte must not
+                // release the rest of slot zero to the ninth WRITE.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), stream.flush())
+                        .await
+                        .is_err()
+                );
+                resume.send(()).unwrap();
+                for i in 9..64 {
+                    stream.write_all(&[i; 33]).await?;
+                }
+                stream.close().await?;
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).await?;
+                assert_eq!(reply, (0..64).collect::<Vec<_>>());
+                Result::Ok(())
+            };
+            let (io, progress) = tokio::join!(io, driver.run());
+            progress?;
+            io
+        },
+        async move |ep| {
+            let (mut stream, driver) = ep.into_credit_ring()?;
+            let io = async move {
+                let mut data = vec![0];
+                stream.read_exact(&mut data).await?;
+                stream.write_all(&[1]).await?;
+                wait.await?;
+                stream.read_to_end(&mut data).await?;
+                assert_eq!(data, (0..64).flat_map(|i| [i; 33]).collect::<Vec<_>>());
+                for i in 0..64 {
+                    stream.write_all(&[i]).await?;
+                }
+                Result::Ok(())
+            };
+            let (io, progress) = tokio::join!(io, driver.run());
+            progress?;
+            io
+        },
+    )
+}
+
+#[test]
+fn tcp_credit_partial_slot_and_wrap() -> Result {
+    credit_window(c"tcp")
+}
+
+#[test]
+fn verbs_credit_partial_slot_and_wrap() -> Result {
+    credit_window(c"verbs")
+}
+
+#[test]
+fn credit_read_after_driver_retirement() -> Result {
+    async fn exchange(ep: Endpoint) -> Result {
+        let (mut stream, driver) = ep.into_credit_ring()?;
+        stream.write_all(b"still readable").await?;
+        let (close, progress) = tokio::join!(stream.close(), driver.run());
+        progress?;
+        close?;
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).await?;
+        assert_eq!(data, b"still readable");
+        Ok(())
+    }
+    ring_pair(c"tcp", false, exchange, exchange)
+}
+
+#[test]
+fn credit_requires_rma_discovery() -> Result {
+    async fn check(ep: Endpoint) -> Result {
+        assert!(matches!(ep.into_credit_ring(), Err(Error::Unsupported(_))));
+        Ok(())
+    }
+    pair(c"tcp", false, check, check)
+}
+
+#[test]
+fn read_ring_rejects_tcp() -> Result {
+    async fn check(ep: Endpoint) -> Result {
+        assert!(matches!(ep.into_read_ring(), Err(Error::Unsupported(_))));
+        Ok(())
+    }
+    ring_pair(c"tcp", false, check, check)
+}
+
+#[test]
+fn read_ring_pipeline_heartbeat_and_shutdown() -> Result {
+    ring_pair(
+        c"verbs",
+        false,
+        async |ep| {
+            let (mut stream, driver) = ep.into_read_ring()?;
+            let io = async move {
+                stream.write_all(&[0]).await?;
+                // Do not poll the driver between writes: 41 posts fit, then
+                // the three-entry guard must block even with ample free bytes.
+                for i in 1..41 {
+                    assert_eq!(stream.write(&[i]).now_or_never().unwrap()?, 1);
+                }
+                assert!(stream.write(&[255]).now_or_never().is_none());
+                assert!(stream.flush().now_or_never().is_none());
+                stream.write_all(&[41]).await?;
+                stream.close().await?;
+                stream.close().await?;
+                assert_eq!(
+                    stream.write(&[1]).await.unwrap_err().kind(),
+                    ErrorKind::BrokenPipe
+                );
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).await?;
+                assert_eq!(reply, b"ok");
+                Result::Ok(())
+            };
+            let (work, progress) = tokio::join!(io, driver.run());
+            progress?;
+            work
+        },
+        async |ep| {
+            let (mut stream, driver) = ep.into_read_ring()?;
+            let io = async move {
+                let mut data = Vec::new();
+                stream.read_to_end(&mut data).await?;
+                assert_eq!(data, (0..42).collect::<Vec<_>>());
+                stream.write_all(b"ok").await?;
+                Result::Ok(())
+            };
+            let (work, progress) = tokio::join!(io, driver.run());
+            progress?;
+            work
+        },
+    )
+}
+
+#[test]
+fn read_ring_overlaps_proactive_refresh_and_rejects_mid_record_head() -> Result {
+    let (finish, wait) = futures_channel::oneshot::channel();
+    ring_pair(
+        c"verbs",
+        false,
+        async move |ep| {
+            let (mut stream, driver) = ep.into_read_ring()?;
+            let io = async {
+                let frame = [7; 4096];
+                for _ in 0..13 {
+                    stream.write_all(&frame).await?;
+                }
+                stream.flush().await?;
+                // The 14th WRITE crosses low water. The 15th must still post
+                // before the driver can collect the outstanding head READ.
+                for _ in 0..2 {
+                    assert_eq!(stream.write(&frame).now_or_never().unwrap()?, frame.len());
+                }
+                Result::Ok(())
+            };
+            let (work, progress) = tokio::join!(io, driver.run());
+            work?;
+            assert!(matches!(
+                progress,
+                Err(Error::Unexpected("head not on a posted record boundary"))
+            ));
+            finish.send(()).unwrap();
+            Ok(())
+        },
+        async move |mut ep| {
+            let mut token = [0; 58];
+            assert_eq!(ep.recv(&mut token, WAIT)?, token.len());
+            assert_eq!(&token[..4], b"LFR1");
+            let data = ep.export(vec![0; 65536], RemoteAccess::Write)?;
+            let mut words = vec![0; 8];
+            words[..4].copy_from_slice(&1u32.to_ne_bytes());
+            let control = ep.export(words, RemoteAccess::Read)?;
+            token[8..33].copy_from_slice(&data.descriptor().to_bytes());
+            token[33..].copy_from_slice(&control.descriptor().to_bytes());
+            ep.send(&token, WAIT)?;
+            for i in 0..14 {
+                assert_eq!(ep.recv_write_data(WAIT)?, (i * 4096) << 16 | 4096);
+            }
+            wait.await?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn read_ring_partial_consumption_and_padding() -> Result {
+    let (resume, wait) = futures_channel::oneshot::channel();
+    ring_pair(
+        c"verbs",
+        false,
+        async move |ep| {
+            let (mut stream, driver) = ep.into_read_ring()?;
+            let io = async move {
+                stream.write_all(&vec![7; 65_407]).await?;
+                stream.flush().await?;
+                let mut ack = [0];
+                stream.read_exact(&mut ack).await?;
+                assert_eq!(ack, [1]);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), stream.write(&[0]))
+                        .await
+                        .is_err()
+                );
+                resume.send(()).unwrap();
+                stream.write_all(&vec![13; 75_000]).await?;
+                stream.close().await?;
+                Result::Ok(())
+            };
+            let (work, progress) = tokio::join!(io, driver.run());
+            progress?;
+            work
+        },
+        async move |ep| {
+            let (mut stream, driver) = ep.into_read_ring()?;
+            let io = async move {
+                let mut data = vec![0; 4095];
+                stream.read_exact(&mut data).await?;
+                stream.write_all(&[1]).await?;
+                wait.await?;
+                stream.read_to_end(&mut data).await?;
+                assert_eq!(data.len(), 65_407 + 75_000);
+                assert!(data[..65_407].iter().all(|&b| b == 7));
+                assert!(data[65_407..].iter().all(|&b| b == 13));
+                Result::Ok(())
+            };
+            let (work, progress) = tokio::join!(io, driver.run());
+            progress?;
+            work
+        },
+    )
+}
+
+#[test]
+fn credit_rejects_unearned_advance() -> Result {
+    let (finish, wait) = futures_channel::oneshot::channel();
+    ring_pair(
+        c"tcp",
+        false,
+        async move |mut ep| {
+            let mut token = [0; 29];
+            assert_eq!(ep.recv(&mut token, WAIT)?, token.len());
+            assert_eq!(&token[..4], b"LFC1");
+            let target = RemoteRegion::from_bytes(token[4..].try_into()?)?;
+            let grant = ep.export(vec![0; target.capacity()], target.access())?;
+            token[4..].copy_from_slice(&grant.descriptor().to_bytes());
+            ep.send(&token, WAIT)?;
+            ep.write_with_data(target, target.capacity() - 1, &[0], 0x8000_0001, WAIT)?;
+            wait.await?;
+            Ok(())
+        },
+        async move |ep| {
+            let (mut stream, driver) = ep.into_credit_ring()?;
+            let mut byte = [0];
+            let (read, progress) = tokio::join!(stream.read(&mut byte), driver.run());
+            assert!(matches!(
+                progress,
+                Err(Error::Unexpected("invalid credit advance"))
+            ));
+            assert_eq!(read.unwrap_err().kind(), ErrorKind::InvalidData);
+            finish.send(()).unwrap();
+            Ok(())
+        },
+    )
+}
+
+fn release_drains(rma: bool) -> Result {
+    endpoints(
+        c"tcp",
+        false,
+        rma,
+        async |ep| {
+            let (stream, driver) = stream(ep)?;
+            drop(stream);
+            driver.run().await?;
+            Ok(())
+        },
+        async |ep| {
+            let (mut stream, driver) = stream(ep)?;
+            let io = async move {
+                for _ in 0..32 {
+                    stream.write_all(b"discard").await?;
+                }
+                stream.close().await
+            };
+            let (io, progress) = tokio::join!(io, driver.run());
+            progress?;
+            io?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn release_drains_unread_peer_data() -> Result {
+    release_drains(false)
+}
+
+#[test]
+fn credit_release_returns_capacity_for_unread_data() -> Result {
+    release_drains(true)
+}
+
+#[test]
+fn disconnect_without_fin_is_not_eof() -> Result {
+    pair(
+        c"tcp",
+        false,
+        async |ep| {
+            ep.close()?;
+            Ok(())
+        },
+        async |ep| {
+            let (mut stream, driver) = ep.into_stream()?;
+            let mut buf = [0; 1];
+            let (read, progress) = tokio::join!(stream.read(&mut buf), driver.run());
+            assert!(progress.is_err());
+            assert_eq!(read.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn cancellation_and_explicit_abort_fail_stream_io() -> Result {
+    pair(
+        c"tcp",
+        false,
+        async |ep| {
+            let (mut stream, driver) = ep.into_stream()?;
+            let mut buf = [0; 1];
+            assert!(stream.read(&mut buf).now_or_never().is_none());
+            drop(driver);
+            assert_eq!(
+                stream.read(&mut buf).await.unwrap_err().kind(),
+                ErrorKind::ConnectionAborted
+            );
+            Ok(())
+        },
+        async |ep| {
+            let (mut stream, driver) = ep.into_stream()?;
+            stream.abort();
+            assert!(driver.run().await.is_err());
+            assert_eq!(
+                stream.flush().await.unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+            Ok(())
+        },
+    )
+}
+
+#[cfg(feature = "tokio")]
+async fn duplex(ep: Endpoint) -> Result {
+    duplex_stream(stream(ep)?, 64 * 1024).await
+}
+
+#[cfg(feature = "tokio")]
+async fn duplex_stream((stream, driver): (ByteStream, StreamDriver), max_write: usize) -> Result {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let send = async move {
+        let payload = vec![0x5a; 1_100_000];
+        let n = writer
+            .write_vectored(&[IoSlice::new(&payload[..10]), IoSlice::new(&payload[10..])])
+            .await?;
+        assert_eq!(n, max_write);
+        writer.write_all(&payload[n..]).await?;
+        writer.shutdown().await
+    };
+    let recv = async move {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).await?;
+        assert_eq!(data, vec![0x5a; 1_100_000]);
+        std::io::Result::Ok(())
+    };
+    let (sent, received, progress) = tokio::join!(send, recv, driver.run_tokio());
+    progress?;
+    sent?;
+    received?;
+    Ok(())
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_full_duplex_fd() -> Result {
+    pair(c"tcp", true, duplex, duplex)
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_verbs_full_duplex_fd() -> Result {
+    pair(c"verbs", true, duplex, duplex)
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_tcp_credit_duplex_fd() -> Result {
+    ring_pair(c"tcp", true, duplex, duplex)
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_verbs_credit_duplex_fd() -> Result {
+    ring_pair(c"verbs", true, duplex, duplex)
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_read_ring_duplex_fd() -> Result {
+    async fn exchange(ep: Endpoint) -> Result {
+        duplex_stream(ep.into_read_ring()?, 4096).await
+    }
+    ring_pair(c"verbs", true, exchange, exchange)
+}
