@@ -234,6 +234,11 @@ pub struct Domain {
 }
 
 impl Domain {
+    #[cfg(feature = "tokio")]
+    pub(crate) fn fabric(&self) -> &Fid<fid_fabric> {
+        &self._fabric
+    }
+
     pub fn requires_local_registration(&self) -> bool {
         self.local_mr
     }

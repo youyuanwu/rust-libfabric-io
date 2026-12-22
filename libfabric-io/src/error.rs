@@ -6,6 +6,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[cfg(feature = "tokio")]
+    #[error("wait descriptor: {0}")]
+    Wait(#[from] std::io::Error),
     #[error("{operation}: {message} (FI errno {code}, provider errno {provider_code})")]
     Fabric {
         operation: &'static str,

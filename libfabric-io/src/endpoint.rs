@@ -3,6 +3,7 @@ use crate::fabric::{Fid, Info};
 use crate::{Domain, Error, Fabric, Result};
 use libfabric_io_sys::*;
 use socket2::{SockAddr, SockAddrStorage};
+use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::ptr::{NonNull, null, null_mut};
 use std::time::Duration;
@@ -19,7 +20,7 @@ impl Fabric {
         if !self.info.source {
             return Err(Error::InvalidArgument("listen requires a local address"));
         }
-        let events = Fid::events(&self)?;
+        let events = Fid::events(&self, FI_WAIT_UNSPEC)?;
         let pep = unsafe {
             let pep = Fid::open("fi_passive_ep", |out| {
                 fi_passive_ep(self.raw.ptr(), self.info.raw.0.as_ptr(), out, null_mut())
@@ -36,13 +37,22 @@ impl Fabric {
     }
 
     pub fn connect(&self, timeout: Duration) -> Result<Endpoint> {
+        self.connect_with_wait(timeout, FI_WAIT_UNSPEC)
+    }
+
+    /// Request file-descriptor waits for both queues, for use with `run_tokio`.
+    pub fn connect_fd(&self, timeout: Duration) -> Result<Endpoint> {
+        self.connect_with_wait(timeout, FI_WAIT_FD)
+    }
+
+    fn connect_with_wait(&self, timeout: Duration, wait: fi_wait_obj) -> Result<Endpoint> {
         let timeout = milliseconds(timeout)?;
         let info = &self.info.raw;
         let dest = unsafe { (*info.0.as_ptr()).dest_addr };
         if self.info.source || dest.is_null() {
             return Err(Error::InvalidArgument("connect requires a remote address"));
         }
-        let endpoint = Endpoint::open(self, info)?;
+        let endpoint = Endpoint::open(self, info, wait)?;
         endpoint.enable()?;
         unsafe {
             check(
@@ -76,11 +86,20 @@ impl Listener {
 
     /// Wait for a request and then for connection establishment, each up to `timeout`.
     pub fn accept(&mut self, timeout: Duration) -> Result<Endpoint> {
+        self.accept_with_wait(timeout, FI_WAIT_UNSPEC)
+    }
+
+    /// Accept with file-descriptor waits for both queues, for use with `run_tokio`.
+    pub fn accept_fd(&mut self, timeout: Duration) -> Result<Endpoint> {
+        self.accept_with_wait(timeout, FI_WAIT_FD)
+    }
+
+    fn accept_with_wait(&mut self, timeout: Duration, wait: fi_wait_obj) -> Result<Endpoint> {
         let timeout = milliseconds(timeout)?;
         let event = self.events.wait_event(FI_CONNREQ, timeout)?;
         let info =
             Info(NonNull::new(event.info).ok_or(Error::Unexpected("missing connection info"))?);
-        let endpoint = match Endpoint::open(&self.fabric, &info) {
+        let endpoint = match Endpoint::open(&self.fabric, &info, wait) {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let ret = unsafe { fi_reject(self.pep.ptr(), (*event.info).handle, null(), 0) };
@@ -104,16 +123,30 @@ impl Listener {
 pub struct Endpoint {
     ep: Option<Fid<fid_ep>>,
     pending: Option<Buffer>,
-    events: Fid<fid_eq>,
-    completions: Fid<fid_cq>,
+    pub(crate) events: Fid<fid_eq>,
+    pub(crate) completions: Fid<fid_cq>,
+    pub(crate) max_depth: usize,
     domain: Domain,
 }
 
 impl Endpoint {
-    fn open(fabric: &Fabric, info: &Info) -> Result<Self> {
+    fn open(fabric: &Fabric, info: &Info, wait: fi_wait_obj) -> Result<Self> {
         let domain = fabric.domain_for(info)?;
-        let events = Fid::events(fabric)?;
-        let completions = Fid::completions(&domain)?;
+        let events = Fid::events(fabric, wait)?;
+        let max_depth = unsafe {
+            let info = info.0.as_ref();
+            let tx = info
+                .tx_attr
+                .as_ref()
+                .ok_or(Error::Unexpected("missing transmit attributes"))?;
+            let rx = info
+                .rx_attr
+                .as_ref()
+                .ok_or(Error::Unexpected("missing receive attributes"))?;
+            // Bound the shared CQ reservation to 128 sends plus 128 receives.
+            tx.size.min(rx.size).min(128)
+        };
+        let completions = Fid::completions(&domain, 2 * max_depth, wait)?;
         let ep = unsafe {
             Fid::open("fi_endpoint", |out| {
                 fi_endpoint(domain.raw.ptr(), info.0.as_ptr(), out, null_mut())
@@ -124,11 +157,12 @@ impl Endpoint {
             pending: None,
             events,
             completions,
+            max_depth,
             domain,
         })
     }
 
-    fn ep(&self) -> Result<&Fid<fid_ep>> {
+    pub(crate) fn ep(&self) -> Result<&Fid<fid_ep>> {
         self.ep.as_ref().ok_or(Error::Closed)
     }
 
@@ -172,61 +206,53 @@ impl Endpoint {
     ) -> Result<(Buffer, usize)> {
         let timeout = milliseconds(timeout)?;
         let ep = self.ep()?.ptr();
-        let mut buffer = Buffer::new(&self.domain, data, direction)?;
-        let ptr = buffer.data.as_mut_ptr().cast();
-        let len = buffer.data.len();
-        let desc = buffer
-            .mr
-            .as_ref()
-            .map_or(null_mut(), |mr| unsafe { fi_mr_desc(mr.ptr()) });
-        unsafe {
-            if direction == FI_SEND {
-                check(
-                    "fi_send",
-                    fi_send(ep, ptr, len, desc, FI_ADDR_UNSPEC, null_mut()) as i32,
-                )?;
-            } else {
-                check(
-                    "fi_recv",
-                    fi_recv(ep, ptr, len, desc, FI_ADDR_UNSPEC, null_mut()) as i32,
-                )?;
-            }
-        }
+        let mut buffer = Buffer::new(&self.domain, data, direction, 0)?;
+        unsafe { buffer.post(ep, direction, null_mut())? };
         self.pending = Some(buffer);
         match self.completions.wait_completion(direction, timeout) {
             Ok(len) => Ok((self.pending.take().unwrap(), len)),
             Err(error) => {
-                self.retire();
+                if let Err(close) = self.retire() {
+                    tracing::error!(%close, "endpoint close failed; retaining pending storage");
+                }
                 Err(error)
             }
         }
     }
 
-    fn retire(&mut self) {
+    pub(crate) fn retire(&mut self) -> Result<()> {
         if let Some(ep) = self.ep.take() {
             if let Err(error) = ep.close() {
                 // A failed close does not prove the provider stopped accessing memory.
                 std::mem::forget(self.pending.take());
-                tracing::error!(%error, "endpoint close failed; retaining pending storage");
+                return Err(error);
             }
             self.pending = None;
         }
+        Ok(())
     }
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        self.retire();
+        if let Err(error) = self.retire() {
+            tracing::error!(%error, "endpoint close failed; retaining pending storage");
+        }
     }
 }
 
-struct Buffer {
+pub(crate) struct Buffer {
     data: Vec<u8>,
     mr: Option<Fid<fid_mr>>,
 }
 
 impl Buffer {
-    fn new(domain: &Domain, mut data: Vec<u8>, direction: u32) -> Result<Self> {
+    pub(crate) fn new(
+        domain: &Domain,
+        mut data: Vec<u8>,
+        direction: u32,
+        key: u64,
+    ) -> Result<Self> {
         let mr = if domain.requires_local_registration() && !data.is_empty() {
             Some(unsafe {
                 Fid::open("fi_mr_reg", |out| {
@@ -236,7 +262,7 @@ impl Buffer {
                         data.len(),
                         u64::from(direction),
                         0,
-                        0,
+                        key,
                         0,
                         out,
                         null_mut(),
@@ -248,14 +274,54 @@ impl Buffer {
         };
         Ok(Self { data, mr })
     }
-}
 
-impl Drop for Buffer {
-    fn drop(&mut self) {
+    /// The endpoint, buffer and registration must remain live until completion or successful close.
+    pub(crate) unsafe fn post(
+        &mut self,
+        ep: *mut fid_ep,
+        direction: u32,
+        context: *mut c_void,
+    ) -> Result<()> {
+        let ptr = self.data.as_mut_ptr().cast();
+        let len = self.data.len();
+        let desc = self
+            .mr
+            .as_ref()
+            .map_or(null_mut(), |mr| unsafe { fi_mr_desc(mr.ptr()) });
+        unsafe {
+            if direction == FI_SEND {
+                check(
+                    "fi_send",
+                    fi_send(ep, ptr, len, desc, FI_ADDR_UNSPEC, context) as i32,
+                )
+            } else {
+                check(
+                    "fi_recv",
+                    fi_recv(ep, ptr, len, desc, FI_ADDR_UNSPEC, context) as i32,
+                )
+            }
+        }
+    }
+
+    fn deregister(&mut self) -> Result<()> {
         if let Some(mr) = self.mr.take()
             && let Err(error) = mr.close()
         {
             std::mem::forget(std::mem::take(&mut self.data));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_vec(mut self) -> Result<Vec<u8>> {
+        self.deregister()?;
+        Ok(std::mem::take(&mut self.data))
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let Err(error) = self.deregister() {
             tracing::error!(%error, "deregistration failed; retaining buffer");
         }
     }

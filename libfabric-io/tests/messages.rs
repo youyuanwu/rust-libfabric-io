@@ -1,4 +1,4 @@
-use libfabric_io::{Error, FabricInfo, Listener, Result};
+use libfabric_io::{CompletionDriver, Error, FabricInfo, Listener, Result, TrySubmitError};
 use std::ffi::CStr;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -30,13 +30,20 @@ fn tcp_ping_pong() -> Result<()> {
 
 #[test]
 fn verbs_ping_pong() -> Result<()> {
+    let Some(listener) = rxe_listener()? else {
+        return Ok(());
+    };
+    ping_pong(listener, c"verbs")
+}
+
+fn rxe_listener() -> Result<Option<Listener>> {
     let Some(info) = FabricInfo::local_ipv4()?.into_iter().find(|info| {
         info.provider_name() == c"verbs" && info.domain_name().to_bytes().starts_with(b"rxe")
     }) else {
         tracing::warn!("SKIPPED: test requires a local RXE verbs provider");
-        return Ok(());
+        return Ok(None);
     };
-    ping_pong(info.open()?.listen()?, c"verbs")
+    Ok(Some(info.open()?.listen()?))
 }
 
 fn ping_pong(mut listener: Listener, provider: &'static CStr) -> Result<()> {
@@ -100,7 +107,24 @@ fn truncated_message_reports_completion_error_without_copying() -> Result<()> {
     let mut listener = listen()?;
     let addr = listener.local_addr()?;
     let (done, wait) = std::sync::mpsc::channel();
-    let client = std::thread::spawn(move || -> Result<()> {
+    let client = oversized_send(addr, wait);
+    let mut endpoint = listener.accept(WAIT)?;
+    let mut buf = [42; 2];
+    let error = endpoint.recv(&mut buf, WAIT).unwrap_err();
+    done.send(()).unwrap();
+    assert!(
+        matches!(error, Error::Fabric { code, .. } if code == libfabric_io_sys::FI_ETRUNC as i32),
+        "{error}"
+    );
+    assert_eq!(buf, [42; 2]);
+    client.join().unwrap()
+}
+
+fn oversized_send(
+    addr: SocketAddr,
+    wait: std::sync::mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<Result<()>> {
+    std::thread::spawn(move || -> Result<()> {
         let mut endpoint = tcp(FabricInfo::for_connect(addr)?).open()?.connect(WAIT)?;
         let sent = endpoint.send(b"too long", WAIT);
         wait.recv_timeout(WAIT).expect("server finished");
@@ -111,15 +135,149 @@ fn truncated_message_reports_completion_error_without_copying() -> Result<()> {
             }
             other => other,
         }
-    });
-    let mut endpoint = listener.accept(WAIT)?;
-    let mut buf = [42; 2];
-    let error = endpoint.recv(&mut buf, WAIT).unwrap_err();
+    })
+}
+
+#[tokio::test]
+async fn async_truncation_reaches_the_receive_ticket() -> Result<()> {
+    let mut listener = listen()?;
+    let (done, wait) = std::sync::mpsc::channel();
+    let client = oversized_send(listener.local_addr()?, wait);
+    let (ep, driver) = listener.accept(WAIT)?.into_async(1)?;
+    let received = ep.try_recv(vec![0; 2]).unwrap();
+    drop(ep);
+    let (progress, result) =
+        tokio::time::timeout(WAIT, async { tokio::join!(driver.run(), received) })
+            .await
+            .expect("completion driver stalled");
     done.send(()).unwrap();
     assert!(
-        matches!(error, Error::Fabric { code, .. } if code == libfabric_io_sys::FI_ETRUNC as i32),
+        matches!(progress, Ok(()) | Err(Error::Closed)),
+        "{progress:?}"
+    );
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, Error::Fabric { operation: "fi_cq_read", code, .. } if code == libfabric_io_sys::FI_ETRUNC as i32),
         "{error}"
     );
-    assert_eq!(buf, [42; 2]);
+    client.join().unwrap()
+}
+
+#[tokio::test]
+async fn async_tcp_messages() -> Result<()> {
+    async_exchange(listen()?, c"tcp", Listener::accept, CompletionDriver::run).await
+}
+
+#[tokio::test]
+async fn async_verbs_messages() -> Result<()> {
+    let Some(listener) = rxe_listener()? else {
+        return Ok(());
+    };
+    async_exchange(listener, c"verbs", Listener::accept, CompletionDriver::run).await
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn async_tcp_wait_fd() -> Result<()> {
+    async_exchange(
+        listen()?,
+        c"tcp",
+        Listener::accept_fd,
+        CompletionDriver::run_tokio,
+    )
+    .await
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn async_verbs_wait_fd() -> Result<()> {
+    let Some(listener) = rxe_listener()? else {
+        return Ok(());
+    };
+    async_exchange(
+        listener,
+        c"verbs",
+        Listener::accept_fd,
+        CompletionDriver::run_tokio,
+    )
+    .await
+}
+
+async fn async_exchange<F: Future<Output = Result<()>>>(
+    mut listener: Listener,
+    provider: &'static CStr,
+    accept: fn(&mut Listener, Duration) -> Result<libfabric_io::Endpoint>,
+    run: impl FnOnce(CompletionDriver) -> F,
+) -> Result<()> {
+    let addr = listener.local_addr()?;
+    let (done, wait) = std::sync::mpsc::channel();
+    let client = std::thread::spawn(move || -> Result<()> {
+        let info = FabricInfo::for_connect(addr)?
+            .into_iter()
+            .find(|info| info.provider_name() == provider)
+            .expect("matching client provider");
+        let mut endpoint = info.open()?.connect(WAIT)?;
+        let mut reply = [0; 8];
+        assert_eq!(endpoint.recv(&mut reply, WAIT)?, 5);
+        assert_eq!(&reply[..5], b"ready");
+        for message in [b"one", b"two", b"end"] {
+            endpoint.send(message, WAIT)?;
+        }
+        wait.recv_timeout(WAIT).expect("server finished");
+        Ok(())
+    });
+    let (ep, driver) = accept(&mut listener, WAIT)?.into_async(2)?;
+    let first = ep.try_recv(vec![0; 8]).unwrap();
+    let second = ep.try_recv(vec![0; 8]).unwrap();
+    drop(first);
+    let spare = match ep.try_recv(vec![42; 8]) {
+        Err(TrySubmitError::WouldBlock(buffer)) => buffer,
+        _ => panic!("a detached receive must still occupy its slot"),
+    };
+    let message = b"ready".to_vec();
+    let address = message.as_ptr();
+    let sent = ep.try_send(message).unwrap();
+    let work = async move {
+        let last = ep.recv(spare).await?;
+        assert_eq!(&last.buffer[..last.len], b"end");
+        assert_eq!(last.buffer[last.len], 42);
+        let second = second.await?;
+        assert_eq!(&second.buffer[..second.len], b"two");
+        let returned = sent.await?;
+        assert_eq!(returned.as_ptr(), address);
+        assert_eq!(returned, b"ready");
+        Ok(())
+    };
+    let result = tokio::time::timeout(WAIT, async { tokio::try_join!(run(driver), work) })
+        .await
+        .expect("completion driver stalled");
+    let _ = done.send(());
+    result?;
+    client.join().unwrap()
+}
+
+#[tokio::test]
+async fn dropping_driver_closes_pending_and_waiting_operations() -> Result<()> {
+    let mut listener = listen()?;
+    let addr = listener.local_addr()?;
+    let (done, wait) = std::sync::mpsc::channel();
+    let client = std::thread::spawn(move || -> Result<()> {
+        let _ep = tcp(FabricInfo::for_connect(addr)?).open()?.connect(WAIT)?;
+        wait.recv_timeout(WAIT).expect("server finished");
+        Ok(())
+    });
+    let (ep, driver) = listener.accept(WAIT)?.into_async(1)?;
+    let ticket = ep.try_recv(vec![0; 32]).unwrap();
+    let mut waiting = Box::pin(ep.recv(vec![0; 32]));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+            .await
+            .is_err()
+    );
+    drop(driver);
+    assert!(matches!(ticket.await, Err(Error::Closed)));
+    assert!(matches!(waiting.await, Err(Error::Closed)));
+    assert!(matches!(ep.send(vec![1]).await, Err(Error::Closed)));
+    done.send(()).unwrap();
     client.join().unwrap()
 }
