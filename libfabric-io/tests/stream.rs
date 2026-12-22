@@ -179,6 +179,77 @@ fn verbs_half_close_and_partial_reads() -> Result {
 }
 
 #[test]
+fn verbs_message_window_is_posted_before_the_first_completion() -> Result {
+    let (ready, start) = std::sync::mpsc::channel();
+    let (flushed, burst) = std::sync::mpsc::channel();
+    pair(
+        c"verbs",
+        false,
+        async move |ep| {
+            let (mut stream, driver) = ep.into_stream()?;
+            start.recv_timeout(WAIT)?;
+            let send = async move {
+                for i in 1..=8 {
+                    stream.write_all(&vec![i; i as usize]).await?;
+                }
+                stream.flush().await?;
+                flushed.send(())?;
+                stream.close().await?;
+                Result::Ok(())
+            };
+            let (io, progress) = tokio::join!(send, driver.run());
+            progress?;
+            io
+        },
+        async move |ep| {
+            let (mut stream, driver) = ep.into_stream()?;
+            let mut progress = std::pin::pin!(driver.run());
+            assert!(progress.as_mut().now_or_never().is_none());
+            ready.send(())?;
+            // Without a full preposted window the RC sender stalls on RNR:
+            // no receive processing is allowed until all eight SENDs complete.
+            burst.recv_timeout(WAIT)?;
+            let read = async move {
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).await?;
+                assert_eq!(
+                    bytes,
+                    (1..=8)
+                        .flat_map(|i| vec![i; i as usize])
+                        .collect::<Vec<_>>()
+                );
+                stream.close().await
+            };
+            let (io, progress) = tokio::join!(read, progress);
+            progress?;
+            io?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn shared_messages_keep_unread_slots_after_retirement() -> Result {
+    async fn exchange(ep: Endpoint) -> Result {
+        let (mut stream, driver) = ep.into_shared_stream()?;
+        let send = async {
+            for i in 1..=3 {
+                stream.write_all(&[i; 17]).await?;
+            }
+            stream.close().await
+        };
+        let (io, progress) = tokio::join!(send, driver.run());
+        progress?;
+        io?;
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).await?;
+        assert_eq!(data, [[1; 17], [2; 17], [3; 17]].concat());
+        Ok(())
+    }
+    pair(c"verbs", false, exchange, exchange)
+}
+
+#[test]
 fn tcp_credit_half_close() -> Result {
     ring_pair(c"tcp", false, request, respond)
 }
@@ -524,6 +595,37 @@ fn disconnect_without_fin_is_not_eof() -> Result {
             Ok(())
         },
     )
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn parked_fd_driver_observes_disconnect_without_fin() -> Result {
+    for provider in [c"tcp", c"verbs"] {
+        let (close, wait) = std::sync::mpsc::channel();
+        pair(
+            provider,
+            true,
+            async move |ep| {
+                wait.recv_timeout(WAIT)?;
+                ep.close()?;
+                Ok(())
+            },
+            async move |ep| {
+                let (mut stream, driver) = ep.into_stream()?;
+                let mut progress = std::pin::pin!(driver.run_tokio());
+                // Post the receives, then poll again to arm the wait FDs.
+                assert!(progress.as_mut().now_or_never().is_none());
+                assert!(progress.as_mut().now_or_never().is_none());
+                close.send(())?;
+                let mut buf = [0; 1];
+                let (read, progress) = tokio::join!(stream.read(&mut buf), progress);
+                assert!(progress.is_err());
+                assert_eq!(read.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[test]

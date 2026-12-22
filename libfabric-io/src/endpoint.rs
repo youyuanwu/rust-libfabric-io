@@ -225,7 +225,7 @@ impl Endpoint {
         let completions = Fid::completions(&domain, 2 * max_depth, wait)?;
         let ep = unsafe {
             Fid::open("fi_endpoint", |out| {
-                fi_endpoint(domain.raw.ptr(), info.0.as_ptr(), out, null_mut())
+                fi_endpoint(domain.resources.raw.ptr(), info.0.as_ptr(), out, null_mut())
             })?
         };
         Ok(Self {
@@ -510,7 +510,7 @@ impl Endpoint {
                     if self.addresses().is_some() && code == FI_EAGAIN as i32 =>
                 {
                     // RxM establishes connections lazily and needs CQ progress before retry.
-                    if self.completions.read(self.addresses())?.is_some() {
+                    if crate::queue::Batch::default().read(self, 1)?.is_some() {
                         return Err(Error::Unexpected("completion before RDM admission"));
                     }
                     if Instant::now() >= deadline {
@@ -694,8 +694,8 @@ impl Buffer {
         std::mem::forget(std::mem::take(&mut self.data));
     }
 
-    pub(crate) fn sample(&self) -> Vec<u8> {
-        self.data.clone()
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.data
     }
 
     pub(crate) fn gather(&mut self, slices: &[std::io::IoSlice<'_>], len: usize) {
@@ -728,7 +728,7 @@ impl Buffer {
             Some(unsafe {
                 Fid::open("fi_mr_reg", |out| {
                     fi_mr_reg(
-                        domain.raw.ptr(),
+                        domain.resources.raw.ptr(),
                         data.as_mut_ptr().cast(),
                         data.len(),
                         u64::from(access),

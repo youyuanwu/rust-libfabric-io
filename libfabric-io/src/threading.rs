@@ -4,15 +4,15 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 /// Single-threaded ownership, the default for async endpoints and streams.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Local;
 
 /// Movable handles and drivers on a domain negotiated with `FI_THREAD_SAFE`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Shared;
 
 /// The two supported ownership policies. Selected when consuming an endpoint.
-pub trait Threading: Storage + Copy + 'static {}
+pub trait Threading: Storage + Copy + Default + 'static {}
 impl Threading for Local {}
 impl Threading for Shared {}
 

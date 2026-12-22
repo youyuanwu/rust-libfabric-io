@@ -1,5 +1,5 @@
 use crate::endpoint::{Buffer, Operation};
-use crate::queue::{CqData, WriteQueue, receive_info};
+use crate::queue::{Batch, CqData, WriteQueue, receive_info};
 use crate::threading::Access;
 use crate::{Endpoint, Error, ExportedRegion, RemoteAccess, RemoteRegion, Result};
 use crate::{Local, Shared, Threading};
@@ -9,15 +9,15 @@ use futures_util::task::AtomicWaker;
 use libfabric_io_sys::*;
 use std::collections::HashMap;
 use std::future::poll_fn;
-use std::io::IoSlice;
-use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+mod slot;
 #[cfg(feature = "tokio")]
 mod tokio_fd;
+pub(crate) use slot::Slot;
 
 /// The original receive allocation and the length of the received message.
 #[derive(Debug)]
@@ -60,32 +60,32 @@ pub enum TrySubmitError<B = Vec<u8>> {
     Failed(#[from] Error),
 }
 
-struct Pending {
-    buffer: Buffer,
+struct Pending<M: Threading> {
+    work: Work<M>,
     direction: u32,
-    pooled: bool,
-    done: oneshot::Sender<Result<Received>>,
 }
 
-enum Payload<'a> {
+enum Work<M: Threading> {
+    Owned(Buffer, oneshot::Sender<Result<Received>>),
+    Slot(Slot<M>),
+}
+
+enum Payload<'a, M: Threading> {
     Owned(Vec<u8>),
-    Gather(&'a [IoSlice<'a>], usize),
-    Head,
+    Slot(&'a mut Slot<M>),
 }
 
-impl Payload<'_> {
+impl<M: Threading> Payload<'_, M> {
     fn unposted(self) -> Vec<u8> {
         match self {
             Self::Owned(bytes) => bytes,
-            Self::Gather(..) | Self::Head => Vec::new(),
+            Self::Slot(_) => Vec::new(),
         }
     }
 }
 
-struct State<M> {
-    pending: HashMap<usize, Pending>,
-    write_slots: Vec<Buffer>,
-    head_slot: Option<Buffer>,
+struct State<M: Threading> {
+    pending: HashMap<usize, Pending<M>>,
     endpoint: Endpoint,
     next_id: usize,
     transmits: usize,
@@ -93,7 +93,6 @@ struct State<M> {
     retry: bool,
     watch_disconnect: bool,
     no_handles: bool,
-    mode: PhantomData<M>,
 }
 
 // SAFETY: into_mode checks the actual domain before creating State<Shared>.
@@ -181,8 +180,6 @@ impl Endpoint {
             write_ready: Event::new(),
             state: M::Lock::from(Some(State {
                 pending: HashMap::with_capacity(2 * depth),
-                write_slots: Vec::new(),
-                head_slot: None,
                 endpoint: self,
                 next_id: 1,
                 transmits: 0,
@@ -190,7 +187,6 @@ impl Endpoint {
                 retry: false,
                 watch_disconnect: false,
                 no_handles: false,
-                mode: PhantomData,
             })),
             progress: AtomicWaker::new(),
             capacity: Event::new(),
@@ -484,44 +480,21 @@ impl<M: Threading> AsyncEndpoint<M> {
         op: Operation,
         output: fn(Received) -> T,
     ) -> std::result::Result<Submitted<T, M>, TrySubmitError> {
-        self.post_payload(Payload::Owned(data), op, output)
-    }
-
-    pub(crate) fn ring_write(
-        &self,
-        remote: RemoteRegion,
-        offset: usize,
-        slices: &[IoSlice<'_>],
-        len: usize,
-    ) -> std::result::Result<Submitted<(), M>, TrySubmitError> {
-        let op = if len == 0 {
-            Operation::padding(remote, offset)?
-        } else {
-            Operation::write(
-                remote,
-                offset,
-                len,
-                Some(((offset as u64) << 16) | len as u64),
-            )?
-        };
-        self.post_payload(Payload::Gather(slices, len), op, |_| ())
-    }
-
-    pub(crate) fn ring_head(
-        &self,
-        remote: RemoteRegion,
-    ) -> std::result::Result<Submitted<u32, M>, TrySubmitError> {
-        self.post_payload(Payload::Head, Operation::read(remote, 0, 4)?, |done| {
-            u32::from_ne_bytes(done.buffer.try_into().unwrap())
+        let result = self
+            .post_payload(Payload::Owned(data), op)?
+            .expect("owned ticket");
+        Ok(Submitted {
+            result,
+            output,
+            _endpoint: self.clone(),
         })
     }
 
-    fn post_payload<T>(
+    fn post_payload(
         &self,
-        payload: Payload<'_>,
+        payload: Payload<'_, M>,
         op: Operation,
-        output: fn(Received) -> T,
-    ) -> std::result::Result<Submitted<T, M>, TrySubmitError> {
+    ) -> std::result::Result<Option<oneshot::Receiver<Result<Received>>>, TrySubmitError> {
         let mut guard = self.0.state.access();
         let state = guard.as_mut().ok_or(Error::Closed)?;
         let dest = op.validate(&state.endpoint)?;
@@ -540,43 +513,23 @@ impl<M: Threading> AsyncEndpoint<M> {
             .ok_or(Error::Unexpected("operation ID exhausted"))?;
         let ep = state.endpoint.ep()?.ptr();
         let domain = state.endpoint.domain();
-        let pooled = !matches!(payload, Payload::Owned(_));
-        let (buffer, write_len) = match payload {
-            Payload::Owned(data) => (Buffer::new(domain, data, direction)?, None),
-            Payload::Gather(slices, len) => {
-                let mut slot = match state.write_slots.pop() {
-                    Some(slot) => slot,
-                    None => Buffer::new(domain, vec![0; crate::stream::READ_WRITE_SIZE], FI_WRITE)?,
-                };
-                slot.gather(slices, len);
-                (slot, Some(len))
+        let (work, result) = match payload {
+            Payload::Owned(data) => {
+                let buffer = Buffer::new(domain, data, direction)?;
+                let (done, result) = oneshot::channel();
+                (Work::Owned(buffer, done), Some(result))
             }
-            Payload::Head => {
-                let slot = match state.head_slot.take() {
-                    Some(slot) => slot,
-                    None => Buffer::new(domain, vec![0; 4], FI_READ)?,
-                };
-                (slot, None)
-            }
+            Payload::Slot(slot) => (Work::Slot(slot.pending(domain, direction)?), None),
         };
-        let (done, result) = oneshot::channel();
-        state.pending.insert(
-            id,
-            Pending {
-                buffer,
-                direction,
-                pooled,
-                done,
-            },
-        );
+        state.pending.insert(id, Pending { work, direction });
         // FI_CONTEXT and FI_CONTEXT2 are excluded at domain creation. The provider
         // only echoes this opaque ID; the registry owns the allocation before post.
         let pending = state
             .pending
             .get_mut(&id)
             .expect("operation just registered");
-        let posted = unsafe {
-            pending.buffer.post(
+        let post = |buffer: &mut Buffer, write_len| unsafe {
+            buffer.post(
                 ep,
                 op,
                 dest,
@@ -584,13 +537,20 @@ impl<M: Threading> AsyncEndpoint<M> {
                 write_len,
             )
         };
+        let posted = match &mut pending.work {
+            Work::Owned(buffer, _) => post(buffer, None),
+            Work::Slot(slot) => slot.submit(post),
+        };
         if let Err(error) = posted {
             let pending = state
                 .pending
                 .remove(&id)
                 .expect("failed post still registered");
             if matches!(error, Error::Fabric { code, .. } if code == FI_EAGAIN as i32) {
-                let data = state.release(pending.buffer, pending.direction, pending.pooled)?;
+                let data = match pending.work {
+                    Work::Owned(buffer, _) => buffer.into_vec()?,
+                    Work::Slot(_) => Vec::new(),
+                };
                 state.retry = true;
                 drop(guard);
                 self.0.progress.wake();
@@ -601,11 +561,7 @@ impl<M: Threading> AsyncEndpoint<M> {
         state.transmits += usize::from(direction != FI_RECV);
         drop(guard);
         self.0.progress.wake();
-        Ok(Submitted {
-            result,
-            output,
-            _endpoint: self.clone(),
-        })
+        Ok(result)
     }
 
     /// Abort outstanding work and stop the driver. All clones become closed.
@@ -631,33 +587,24 @@ impl<M: Threading> AsyncEndpoint<M> {
     }
 }
 
-impl<M> State<M> {
+impl<M: Threading> State<M> {
     fn retire(&mut self) -> Result<()> {
+        if self.endpoint.ep().is_err() {
+            return Ok(());
+        }
         let result = self.endpoint.retire();
-        if result.is_err() {
-            for pending in self.pending.values_mut() {
-                pending.buffer.retain_storage();
+        for pending in self.pending.values_mut() {
+            match &mut pending.work {
+                Work::Owned(buffer, _) if result.is_err() => buffer.retain_storage(),
+                Work::Owned(..) => {}
+                Work::Slot(slot) => slot.retire(result.is_ok()),
             }
         }
         result
     }
-
-    fn release(&mut self, buffer: Buffer, direction: u32, pooled: bool) -> Result<Vec<u8>> {
-        if !pooled {
-            return buffer.into_vec();
-        }
-        if direction == FI_WRITE {
-            self.write_slots.push(buffer);
-            Ok(Vec::new())
-        } else {
-            let sample = buffer.sample();
-            self.head_slot = Some(buffer);
-            Ok(sample)
-        }
-    }
 }
 
-impl<M> Drop for State<M> {
+impl<M: Threading> Drop for State<M> {
     fn drop(&mut self) {
         // Also guard unwinding before Core::close: the registry must never
         // drop an in-flight buffer before the native endpoint is retired.
@@ -686,17 +633,20 @@ impl<M: Threading> Core<M> {
 impl<M: Threading> CompletionDriver<M> {
     /// Runtime-independent busy polling. Each poll handles at most 32 completions.
     pub async fn run(self) -> Result<()> {
-        self.drive(|_| Ok(false), |_| Ok(true)).await
+        self.drive(|_| Ok(false), |_| unreachable!("busy polling never parks"))
+            .await
     }
 
     async fn drive(
         &self,
         can_park: impl Fn(&Endpoint) -> Result<bool>,
-        ready: impl Fn(&mut Context<'_>) -> Result<bool>,
+        ready: impl Fn(&mut Context<'_>) -> Result<(bool, bool)>,
     ) -> Result<()> {
+        let mut check_events = true;
         poll_fn(|cx| {
             self.0.progress.register(cx.waker());
-            for _ in 0..32 {
+            let mut batch = Batch::default();
+            for remaining in (1..=32).rev() {
                 let mut guard = self.0.state.access();
                 let Some(state) = guard.as_mut() else {
                     return Poll::Ready(Ok(()));
@@ -705,26 +655,25 @@ impl<M: Threading> CompletionDriver<M> {
                     drop(guard);
                     return Poll::Ready(self.0.close());
                 }
-                let Some(entry) = state
-                    .endpoint
-                    .completions
-                    .read(state.endpoint.addresses())?
-                else {
-                    match state
-                        .endpoint
-                        .events()
-                        .map_or(Ok(()), |eq| eq.check_connection())
+                let Some(entry) = batch.read(&state.endpoint, remaining)? else {
+                    // On verbs, even an empty EQ read enters the kernel. After
+                    // a successful trywait, let EQ readiness request the next
+                    // probe. A provider refusing to park still needs progress.
+                    if (check_events || state.watch_disconnect || state.pending.is_empty())
+                        && let Some(eq) = state.endpoint.events()
                     {
-                        // A peer can close immediately after the final transfer. Do not
-                        // turn tickets already completed in this sweep into a driver error.
-                        Err(Error::Closed)
-                            if state.pending.is_empty()
-                                || (state.watch_disconnect && state.transmits == 0) =>
-                        {
-                            drop(guard);
-                            return Poll::Ready(self.0.close());
+                        match eq.check_connection() {
+                            // A peer can close immediately after the final transfer. Do not
+                            // turn tickets already completed in this sweep into a driver error.
+                            Err(Error::Closed)
+                                if state.pending.is_empty()
+                                    || (state.watch_disconnect && state.transmits == 0) =>
+                            {
+                                drop(guard);
+                                return Poll::Ready(self.0.close());
+                            }
+                            result => result?,
                         }
-                        result => result?,
                     }
                     let retry = std::mem::take(&mut state.retry);
                     // Manual progress also drives incoming RMA and lazy RDM connections.
@@ -738,7 +687,15 @@ impl<M: Threading> CompletionDriver<M> {
                         self.0.capacity.notify(usize::MAX);
                     }
                     // FD readiness may register or drop an application waker.
-                    if active && (!park || ready(cx)?) {
+                    check_events = true;
+                    if park {
+                        let (cq, eq) = ready(cx)?;
+                        check_events = eq;
+                        if !cq && !eq {
+                            return Poll::Pending;
+                        }
+                    }
+                    if active {
                         cx.waker().wake_by_ref();
                     }
                     return Poll::Pending;
@@ -759,9 +716,19 @@ impl<M: Threading> CompletionDriver<M> {
                     .remove(&entry.id)
                     .expect("validated operation ID");
                 state.transmits -= usize::from(pending.direction != FI_RECV);
+                let (buffer, done) = match pending.work {
+                    Work::Slot(slot) => {
+                        slot.complete(
+                            entry
+                                .result
+                                .map(|msg| (receive_info(&msg, entry.source), msg.len)),
+                        );
+                        continue;
+                    }
+                    Work::Owned(buffer, done) => (buffer, done),
+                };
                 let result = entry.result.and_then(|msg| {
-                    let buffer =
-                        state.release(pending.buffer, pending.direction, pending.pooled)?;
+                    let buffer = buffer.into_vec()?;
                     let info = receive_info(&msg, entry.source);
                     let len = if pending.direction == FI_RECV {
                         info.len
@@ -782,7 +749,7 @@ impl<M: Threading> CompletionDriver<M> {
                     })
                 });
                 drop(guard);
-                let _ = pending.done.send(result);
+                let _ = done.send(result);
                 self.0.capacity.notify(usize::MAX);
             }
             cx.waker().wake_by_ref();

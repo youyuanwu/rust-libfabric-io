@@ -1,13 +1,15 @@
 //! One ordered WRITE-with-data lane for payloads and controls. Mixing SENDs
 //! and WRITEs after setup would split events across two queues on TCP.
 
-use super::{FRAME_SIZE, Frame, Protocol, Role, receive};
+use super::{FRAME_SIZE, Frame, Protocol, Role, prepost, receive};
 use crate::Threading;
+use crate::completion::Slot;
 use crate::endpoint::Operation;
 use crate::rma::RingMemory;
 use crate::threading::Access;
-use crate::{CqData, Endpoint, Error, Received, RemoteAccess, RemoteRegion, Result, Submitted};
+use crate::{CqData, Endpoint, Error, RemoteAccess, RemoteRegion, Result};
 use futures_util::future::{try_join, try_join3};
+use libfabric_io_sys::FI_WRITE;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -49,12 +51,7 @@ impl Ring {
     pub(super) async fn exchange<M: Threading>(&self, protocol: &Protocol<M>) -> Result<()> {
         let ep = &protocol.endpoint;
         let token = receive(ep, TOKEN).await?;
-        let mut posted = VecDeque::new();
-        if self.needs_receives {
-            for _ in 1..DEPTH {
-                posted.push_back(receive(ep, 0).await?);
-            }
-        }
+        let posted = prepost(ep, if self.needs_receives { DEPTH - 1 } else { 0 }, 0).await?;
         let mut bytes = MAGIC.to_vec();
         bytes.extend(self.memory.descriptor().to_bytes());
         let (_, token) = try_join(ep.send(bytes), token).await?;
@@ -104,54 +101,50 @@ impl<M: Threading> Link<'_, M> {
             & MASK
     }
 
-    async fn control(&self, word: u64) -> Result<()> {
+    async fn control(&self, slot: &mut Slot<M>, word: u64) -> Result<()> {
         let op = Operation::write(self.peer, CONTROL, 1, Some(word))?;
-        let ticket = self.protocol.endpoint.admit(vec![0], op, |_| ()).await?;
+        slot.post(&self.protocol.endpoint, op).await?;
         if matches!(
             (self.protocol.role, word),
             (Role::Acceptor, FIN) | (Role::Connector, DRAINED)
         ) {
             self.expect_drained.store(true, Relaxed);
         }
-        ticket.await
+        slot.wait().await?;
+        Ok(())
     }
 
     async fn send(&self) -> Result<()> {
-        loop {
-            let buf = self.protocol.next_output().await;
-            if buf.is_empty() {
-                self.control(FIN).await?;
-                self.protocol.sent(buf, true);
-                return Ok(());
-            }
-            poll_fn(|_| {
-                if self.outstanding() < SLOTS as u32 {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
+        let mut fin = self
+            .protocol
+            .payloads(|buf, cx| {
+                if self.outstanding() == SLOTS as u32 {
+                    return Ok(false);
                 }
+                let slot = self.sent.load(Relaxed) as usize % SLOTS;
+                let op = Operation::write(
+                    self.peer,
+                    slot * FRAME_SIZE,
+                    buf.len(),
+                    Some(buf.len() as u64),
+                )?;
+                if !buf.post_or_retry(&self.protocol.endpoint, op, cx)? {
+                    return Ok(false);
+                }
+                self.sent
+                    .store((self.sent.load(Relaxed) + 1) & MASK, Relaxed);
+                Ok(true)
             })
-            .await;
-            let slot = self.sent.load(Relaxed) as usize % SLOTS;
-            let op = Operation::write(
-                self.peer,
-                slot * FRAME_SIZE,
-                buf.len(),
-                Some(buf.len() as u64),
-            )?;
-            let ticket = self
-                .protocol
-                .endpoint
-                .admit(buf, op, |done| done.buffer)
-                .await?;
-            self.sent
-                .store((self.sent.load(Relaxed) + 1) & MASK, Relaxed);
-            self.protocol.sent(ticket.await?, false);
-        }
+            .await?;
+        fin.gather(&[std::io::IoSlice::new(&[0])], 1);
+        self.control(&mut fin, FIN).await?;
+        self.protocol.sent_fin();
+        Ok(())
     }
 
     async fn credits(&self) -> Result<()> {
         let shared = &self.protocol.shared;
+        let mut control = self.protocol.endpoint.slot(1, FI_WRITE)?;
         let mut last = 0;
         while let Some(count) = poll_fn(|_| {
             let state = shared.state.access();
@@ -165,7 +158,8 @@ impl<M: Threading> Link<'_, M> {
         })
         .await
         {
-            self.control(u64::from(CREDIT | (count & MASK))).await?;
+            self.control(&mut control, u64::from(CREDIT | (count & MASK)))
+                .await?;
             last = count;
         }
         // The connector drains first. The acceptor's reply acknowledges all
@@ -184,20 +178,21 @@ impl<M: Threading> Link<'_, M> {
         if matches!(self.protocol.role, Role::Acceptor) {
             self.protocol.endpoint.watch_disconnect();
         }
-        self.control(DRAINED).await
+        self.control(&mut control, DRAINED).await
     }
 
-    async fn notifications(&self, mut posted: VecDeque<Submitted<Received, M>>) -> Result<()> {
+    async fn notifications(&self, mut posted: VecDeque<Slot<M>>) -> Result<()> {
         let ep = &self.protocol.endpoint;
         let shared = &self.protocol.shared;
         let mut slot = 0;
         loop {
-            let word = if let Some(ticket) = posted.pop_front() {
-                let Some(CqData::Write(word)) = ticket.await?.cq_data else {
+            let word = if let Some(mut notification) = posted.pop_front() {
+                let Some(CqData::Write(word)) = notification.wait().await?.0.cq_data else {
                     return Err(Error::Unexpected("expected credit ring WRITE"));
                 };
                 if word != DRAINED {
-                    posted.push_back(receive(ep, 0).await?);
+                    notification.post(ep, Operation::Recv).await?;
+                    posted.push_back(notification);
                 }
                 word
             } else {

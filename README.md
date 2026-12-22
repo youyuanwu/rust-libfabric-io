@@ -165,9 +165,11 @@ async fn exchange(endpoint: Endpoint) -> Result<Vec<u8>> {
 }
 ```
 
-- `driver.run()` works without Tokio. It busy-polls in bounded turns while
+- `driver.run()` works without Tokio. Both drivers read up to 16 CQ entries
+  per provider call and process at most 32 per poll. `run()` busy-polls while
   operations are pending. `driver.run_tokio()` uses `fi_trywait` and the
-  provider's event and completion FDs. Use an I/O-enabled Tokio runtime;
+  provider's event and completion FDs. Once armed, it uses event readiness
+  rather than probing the connection manager after every CQ drain. Use an I/O-enabled Tokio runtime;
   the example also needs Tokio's `macros` feature.
 - `depth` is a separate budget for transmits (SEND, READ, WRITE, atomics) and receives, up to
   `endpoint.max_async_depth()`. `send` and `recv` wait for admission and
@@ -191,6 +193,12 @@ that can run on different workers, use `into_shared_stream()`,
 corresponding local constructor. The same transport requirements and
 shutdown rules apply. The stream driver handles both the byte protocol and
 native completion queues; do not create a separate completion driver.
+
+All three stream transports reuse private buffers, their local memory
+registrations when required, and their completion state. The protocol and
+CQ run in the same driver task, so steady-state stream operations do not need
+individual completion channels. Ordinary endpoint submissions still return
+the caller's original allocation and retain their independent ticket semantics.
 
 The stream implements `futures_io::AsyncRead` and `AsyncWrite`, including
 vectored writes. The `tokio` feature adds Tokio's I/O traits and FD waits.
@@ -220,8 +228,12 @@ async fn request(endpoint: Endpoint) -> Result<Vec<u8>, Box<dyn std::error::Erro
 ```
 
 The server can read until EOF before writing its reply. Use `driver.run()`
-for runtime-independent busy polling. Both modes bound buffering to one
-outgoing message and eight incoming messages. Writes may accept a prefix;
+for runtime-independent busy polling. Both modes use up to eight 64 KiB
+slots per direction (1 MiB total at full depth), capped by the endpoint's
+queue depth. The driver preposts the receive window and reposts each slot
+only after the application consumes or discards its last byte. It accepts
+one queued message at a time and can pipeline sends in the remaining slots.
+Writes may accept a prefix;
 reads preserve unread bytes across calls. Keep reading while writing large
 requests in both directions to avoid exhausting the receive windows.
 
@@ -247,9 +259,10 @@ driver modes, half-close and release semantics apply. Drive setup and I/O
 concurrently with a caller-owned timeout. There is no protocol fallback.
 
 Each endpoint publishes eight 64 KiB slots and one control byte. A nonempty
-write uses one slot, even for a short prefix. The driver waits for local
-completion before reusing the send buffer, but can fill all eight remote
-slots without a credit round trip. Partial reads retain the slot. Consuming
+write uses one slot, even for a short prefix. Eight private 64 KiB send
+slots allow the driver to pipeline WRITEs, recycling each source only on
+local completion. It can fill all eight remote slots without a credit round
+trip. Partial reads retain the slot. Consuming
 or discarding the last byte returns credit; local WRITE completion does not.
 Keep reads progressing during large full-duplex writes.
 
@@ -299,7 +312,8 @@ physical adapters. TCP is rejected; use the credit ring there instead.
 - The `LFR1` token contains a native-endian `u32` value of 1 and two
   25-byte descriptors: a write-only 64 KiB payload ring and a separate
   read-only eight-byte control region. Each peer posts the token receive
-  and 44 notification receives before sending its token.
+  and 44 notification receives before sending its token. The driver reposts
+  the same registered notification slots, including the one-byte FIN storage.
 - The WRITE notification encodes `offset << 16 | length`. A zero-length
   WRITE skips the remaining suffix on wrap. The reader copies out of the
   registered ring as above and publishes the consumed head at control

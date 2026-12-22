@@ -323,8 +323,14 @@ impl Fabric {
             let raw = Fid::open("fi_domain", |out| {
                 fi_domain(self.raw.ptr(), ptr, out, null_mut())
             })?;
-            Ok(Domain {
+            // Completed stream slots can outlive the endpoint (unread data).
+            #[allow(clippy::arc_with_non_send_sync)]
+            let resources = Arc::new(DomainResources {
                 raw,
+                _fabric: Arc::clone(&self.raw),
+            });
+            Ok(Domain {
+                resources,
                 thread_safe,
                 local_mr: mr_mode & FI_MR_LOCAL != 0 || mode & FI_LOCAL_MR != 0,
                 cq_data_size,
@@ -332,15 +338,19 @@ impl Fabric {
                 extra_caps: requested,
                 mr_mode,
                 next_key: Cell::new(1),
-                _fabric: Arc::clone(&self.raw),
             })
         }
     }
 }
 
+pub(crate) struct DomainResources {
+    pub(crate) raw: Fid<fid_domain>,
+    _fabric: Arc<Fid<fid_fabric>>,
+}
+
 /// A resource domain that retains its fabric until closed.
 pub struct Domain {
-    pub(crate) raw: Fid<fid_domain>,
+    pub(crate) resources: Arc<DomainResources>,
     thread_safe: bool,
     local_mr: bool,
     cq_data_size: usize,
@@ -348,7 +358,6 @@ pub struct Domain {
     extra_caps: u64,
     mr_mode: u32,
     next_key: Cell<u64>,
-    _fabric: Arc<Fid<fid_fabric>>,
 }
 
 impl Domain {
@@ -359,7 +368,7 @@ impl Domain {
 
     #[cfg(feature = "tokio")]
     pub(crate) fn fabric(&self) -> &Fid<fid_fabric> {
-        &self._fabric
+        &self.resources._fabric
     }
 
     pub fn requires_local_registration(&self) -> bool {

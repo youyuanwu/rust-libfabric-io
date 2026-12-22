@@ -63,13 +63,14 @@ impl<M: crate::Threading> CompletionDriver<M> {
                 Ok(true)
             },
             |cx| {
-                for fd in std::iter::once(&cq).chain(eq.as_ref()) {
+                let mut ready = |fd: &AsyncFd<OwnedFd>| -> Result<bool> {
                     if let std::task::Poll::Ready(mut ready) = fd.poll_read_ready(cx)? {
                         ready.clear_ready();
                         return Ok(true);
                     }
-                }
-                Ok(false)
+                    Ok(false)
+                };
+                Ok((ready(&cq)?, eq.as_ref().map_or(Ok(false), ready)?))
             },
         )
         .await
