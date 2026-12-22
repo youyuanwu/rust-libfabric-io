@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["libfabric-io-sys"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/youyuanwu/rust-libfabric-io"
+
+[workspace.dependencies]
+libc = "0.2"
