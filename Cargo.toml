@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["libfabric-io-sys"]
+members = ["libfabric-io-sys", "libfabric-io"]
 
 [workspace.package]
 edition = "2024"
@@ -8,4 +8,5 @@ license = "MIT"
 repository = "https://github.com/youyuanwu/rust-libfabric-io"
 
 [workspace.dependencies]
+libfabric-io-sys = { path = "libfabric-io-sys", version = "0.0.1" }
 libc = "0.2"

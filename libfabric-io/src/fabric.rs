@@ -1,0 +1,240 @@
+use crate::error::check;
+use crate::{Error, Result};
+use libfabric_io_sys::*;
+use socket2::{SockAddr, SockAddrStorage};
+use std::ffi::CStr;
+use std::mem::ManuallyDrop;
+use std::net::SocketAddr;
+use std::ptr::{NonNull, null, null_mut};
+use std::rc::Rc;
+
+pub(crate) struct Fid<T>(NonNull<T>);
+
+impl<T> Fid<T> {
+    /// The opener must return a newly owned libfabric descriptor with a leading `fid`.
+    pub(crate) unsafe fn open(
+        operation: &'static str,
+        open: impl FnOnce(*mut *mut T) -> i32,
+    ) -> Result<Self> {
+        let mut ptr = null_mut();
+        check(operation, open(&mut ptr))?;
+        Ok(Self(NonNull::new(ptr).ok_or(Error::Unexpected(operation))?))
+    }
+
+    pub(crate) fn ptr(&self) -> *mut T {
+        self.0.as_ptr()
+    }
+
+    pub(crate) fn fid(&self) -> *mut fid {
+        self.ptr().cast()
+    }
+
+    pub(crate) fn close(self) -> Result<()> {
+        let handle = ManuallyDrop::new(self);
+        check("fi_close", unsafe { fi_close(handle.fid()) })
+    }
+}
+
+impl<T> Drop for Fid<T> {
+    fn drop(&mut self) {
+        if let Err(error) = check("fi_close", unsafe { fi_close(self.fid()) }) {
+            tracing::error!(%error, "failed to release libfabric descriptor");
+        }
+    }
+}
+
+pub(crate) struct Info(pub(crate) NonNull<fi_info>);
+
+impl Drop for Info {
+    fn drop(&mut self) {
+        unsafe { fi_freeinfo(self.0.as_ptr()) }
+    }
+}
+
+/// One provider's negotiated `FI_EP_MSG` configuration for a socket address.
+pub struct FabricInfo {
+    pub(crate) raw: Info,
+    pub(crate) source: bool,
+}
+
+impl FabricInfo {
+    /// Enumerate local IPv4 interfaces without requesting a specific bind address.
+    pub fn local_ipv4() -> Result<Vec<Self>> {
+        Self::discover(None, true)
+    }
+
+    pub fn for_listen(addr: SocketAddr) -> Result<Vec<Self>> {
+        Self::discover(Some(addr), true)
+    }
+
+    pub fn for_connect(addr: SocketAddr) -> Result<Vec<Self>> {
+        Self::discover(Some(addr), false)
+    }
+
+    fn discover(addr: Option<SocketAddr>, source: bool) -> Result<Vec<Self>> {
+        let mut ep_attr = fi_ep_attr {
+            type_: FI_EP_MSG,
+            ..Default::default()
+        };
+        let mut domain_attr = fi_domain_attr {
+            mr_mode: (FI_MR_LOCAL | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED | FI_MR_PROV_KEY) as i32,
+            ..Default::default()
+        };
+        let mut hints = fi_info {
+            caps: u64::from(FI_MSG | FI_SEND | FI_RECV),
+            mode: FI_RX_CQ_DATA,
+            addr_format: if matches!(addr, Some(SocketAddr::V6(_))) {
+                FI_SOCKADDR_IN6
+            } else {
+                FI_SOCKADDR_IN
+            },
+            ep_attr: &raw mut ep_attr,
+            domain_attr: &raw mut domain_attr,
+            ..Default::default()
+        };
+        let address = addr.map(SockAddr::from);
+        if let Some(address) = &address {
+            let ptr = address.as_ptr().cast_mut().cast();
+            if source {
+                hints.src_addr = ptr;
+                hints.src_addrlen = address.len() as usize;
+            } else {
+                hints.dest_addr = ptr;
+                hints.dest_addrlen = address.len() as usize;
+            }
+        }
+        let mut list = null_mut();
+        unsafe {
+            check(
+                "fi_getinfo",
+                fi_getinfo(
+                    FI_VERSION(FI_MAJOR_VERSION, FI_MINOR_VERSION),
+                    null(),
+                    null(),
+                    0,
+                    &hints,
+                    &mut list,
+                ),
+            )?;
+        }
+        let mut results = Vec::new();
+        let mut remaining = NonNull::new(list).map(Info);
+        while let Some(mut raw) = remaining {
+            // fi_freeinfo frees the whole tail, so give each selection its own node.
+            let next = unsafe { std::mem::replace(&mut raw.0.as_mut().next, null_mut()) };
+            remaining = NonNull::new(next).map(Info);
+            let info = unsafe { raw.0.as_ref() };
+            if info.addr_format != hints.addr_format && info.addr_format != FI_SOCKADDR {
+                continue;
+            }
+            if unsafe {
+                info.fabric_attr.is_null()
+                    || (*info.fabric_attr).prov_name.is_null()
+                    || info.domain_attr.is_null()
+                    || (*info.domain_attr).name.is_null()
+            } {
+                return Err(Error::Unexpected("missing provider or domain name"));
+            }
+            let selection = Self { raw, source };
+            // Some providers substitute a device address for a loopback request.
+            if let Some(requested) = addr
+                && selection.address()? != requested
+            {
+                continue;
+            }
+            results.push(selection);
+        }
+        Ok(results)
+    }
+
+    /// The provider's local bind address or remote connection address.
+    pub fn address(&self) -> Result<SocketAddr> {
+        let info = unsafe { self.raw.0.as_ref() };
+        let (ptr, len) = if self.source {
+            (info.src_addr, info.src_addrlen)
+        } else {
+            (info.dest_addr, info.dest_addrlen)
+        };
+        let mut storage = SockAddrStorage::zeroed();
+        if ptr.is_null() || len > size_of_val(&storage) {
+            return Err(Error::Unexpected("invalid endpoint address"));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), (&raw mut storage).cast(), len);
+            SockAddr::new(storage, len as _)
+                .as_socket()
+                .ok_or(Error::Unexpected("non-IP endpoint address"))
+        }
+    }
+
+    pub fn provider_name(&self) -> &CStr {
+        unsafe { CStr::from_ptr((*(*self.raw.0.as_ptr()).fabric_attr).prov_name) }
+    }
+
+    pub fn domain_name(&self) -> &CStr {
+        unsafe { CStr::from_ptr((*(*self.raw.0.as_ptr()).domain_attr).name) }
+    }
+
+    pub fn open(self) -> Result<Fabric> {
+        let raw = unsafe {
+            Fid::open("fi_fabric", |out| {
+                fi_fabric((*self.raw.0.as_ptr()).fabric_attr, out, null_mut())
+            })?
+        };
+        Ok(Fabric {
+            raw: Rc::new(raw),
+            info: self,
+        })
+    }
+}
+
+/// A fabric with its selected address and provider.
+pub struct Fabric {
+    pub(crate) raw: Rc<Fid<fid_fabric>>,
+    pub(crate) info: FabricInfo,
+}
+
+impl Fabric {
+    pub fn info(&self) -> &FabricInfo {
+        &self.info
+    }
+
+    pub fn open_domain(&self) -> Result<Domain> {
+        self.domain_for(&self.info.raw)
+    }
+
+    pub(crate) fn domain_for(&self, info: &Info) -> Result<Domain> {
+        unsafe {
+            let ptr = info.0.as_ptr();
+            let attr = (*ptr)
+                .domain_attr
+                .as_ref()
+                .ok_or(Error::Unexpected("missing domain attributes"))?;
+            let mr_mode = attr.mr_mode as u32;
+            if (*ptr).mode & !(FI_RX_CQ_DATA | FI_LOCAL_MR) != 0 || mr_mode & FI_MR_ENDPOINT != 0 {
+                return Err(Error::Unsupported("endpoint mode or endpoint-bound memory"));
+            }
+            let raw = Fid::open("fi_domain", |out| {
+                fi_domain(self.raw.ptr(), ptr, out, null_mut())
+            })?;
+            Ok(Domain {
+                raw,
+                local_mr: mr_mode & FI_MR_LOCAL != 0 || (*ptr).mode & FI_LOCAL_MR != 0,
+                _fabric: Rc::clone(&self.raw),
+            })
+        }
+    }
+}
+
+/// A resource domain that retains its fabric until closed.
+pub struct Domain {
+    pub(crate) raw: Fid<fid_domain>,
+    local_mr: bool,
+    _fabric: Rc<Fid<fid_fabric>>,
+}
+
+impl Domain {
+    pub fn requires_local_registration(&self) -> bool {
+        self.local_mr
+    }
+}

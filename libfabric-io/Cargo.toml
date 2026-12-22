@@ -1,0 +1,13 @@
+[package]
+name = "libfabric-io"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Safe synchronous message endpoints for libfabric"
+
+[dependencies]
+libfabric-io-sys.workspace = true
+socket2 = "0.6"
+thiserror = "2"
+tracing = "0.1"
