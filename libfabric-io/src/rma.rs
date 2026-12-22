@@ -4,6 +4,7 @@ use libfabric_io_sys::*;
 use std::cell::Cell;
 use std::io;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Permissions granted to the other endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +231,49 @@ impl RingMemory {
             }
         }
         Ok(())
+    }
+}
+
+/// Two independently updated, native-endian words. Only external RC reads
+/// are allowed; a userspace provider could race the stores with a memcpy.
+pub(crate) struct RingControl {
+    grant: ExportedRegion,
+    base: *mut u32,
+}
+
+impl RingControl {
+    pub(crate) fn publish(ep: &mut Endpoint) -> Result<Self> {
+        if ep.protocol != FI_PROTO_RDMA_CM_IB_RC || !ep.domain().virtual_addresses() {
+            return Err(Error::Unsupported(
+                "live control words require RDMA CM InfiniBand RC",
+            ));
+        }
+        let mut bytes = vec![0u8; 8];
+        let base = bytes.as_mut_ptr().cast::<u32>();
+        if !base.cast::<AtomicU32>().is_aligned() {
+            return Err(Error::Unsupported("unaligned control words"));
+        }
+        let grant = ep.export(bytes, RemoteAccess::Read)?;
+        Ok(Self { grant, base })
+    }
+
+    pub(crate) fn descriptor(&self) -> RemoteRegion {
+        self.grant.descriptor()
+    }
+
+    pub(crate) fn publish_head(&self, head: u32) {
+        self.store(0, head);
+    }
+
+    pub(crate) fn ready(&self) {
+        self.store(1, u32::MAX);
+    }
+
+    fn store(&self, index: usize, value: u32) {
+        assert!(index < 2);
+        // SAFETY: as for RingMemory, the private grant pins the allocation
+        // even after retirement. No local non-atomic access overlaps a store.
+        unsafe { AtomicU32::from_ptr(self.base.add(index)) }.store(value, Ordering::Release);
     }
 }
 

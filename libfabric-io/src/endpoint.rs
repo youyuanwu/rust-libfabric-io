@@ -163,6 +163,7 @@ pub struct Endpoint {
     pub(crate) protocol: u32,
     pub(crate) stream_role: Option<Role>,
     pub(crate) ordered_writes: bool,
+    pub(crate) ordered_fin: bool,
     pub(crate) exports: Vec<Export>,
     pub(crate) writes: WriteQueue,
     domain: Domain,
@@ -176,7 +177,7 @@ impl Endpoint {
         } else {
             Binding::Connected(Fid::events(fabric, wait)?)
         };
-        let (max_depth, protocol, stream_role, ordered_writes) = unsafe {
+        let (max_depth, protocol, stream_role, ordered_writes, ordered_fin) = unsafe {
             let info = info.0.as_ref();
             let attr = info
                 .ep_attr
@@ -212,6 +213,7 @@ impl Endpoint {
                 attr.protocol,
                 stream_role,
                 ordered_writes,
+                tx.msg_order & rx.msg_order & u64::from(FI_ORDER_SAW) != 0,
             )
         };
         let completions = Fid::completions(&domain, 2 * max_depth, wait)?;
@@ -229,6 +231,7 @@ impl Endpoint {
             protocol,
             stream_role,
             ordered_writes,
+            ordered_fin,
             exports: Vec::new(),
             writes: WriteQueue::default(),
             domain,
@@ -483,7 +486,8 @@ impl Endpoint {
         let deadline = Instant::now() + timeout;
         loop {
             // Reserve null for unsolicited notifications, even with only one post.
-            let posted = unsafe { buffer.post(ep, op, dest, std::ptr::without_provenance_mut(1)) };
+            let posted =
+                unsafe { buffer.post(ep, op, dest, std::ptr::without_provenance_mut(1), None) };
             match posted {
                 Err(Error::Fabric { code, .. })
                     if self.addresses().is_some() && code == FI_EAGAIN as i32 =>
@@ -594,6 +598,11 @@ pub(crate) enum Operation {
 }
 
 impl Operation {
+    pub(crate) fn padding(remote: RemoteRegion, offset: usize) -> Result<Self> {
+        // The zero-byte WRITE still needs a valid in-region start address.
+        Self::write(remote, offset, 1, Some((offset as u64) << 16))
+    }
+
     pub(crate) fn read(remote: RemoteRegion, offset: usize, len: usize) -> Result<Self> {
         Ok(Self::Read {
             addr: remote.checked_addr(offset, len, RemoteAccess::Read)?,
@@ -663,6 +672,25 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
+    pub(crate) fn sample(&self) -> Vec<u8> {
+        self.data.clone()
+    }
+
+    pub(crate) fn gather(&mut self, slices: &[std::io::IoSlice<'_>], len: usize) {
+        // Do not grow or move a registered allocation.
+        assert!(len <= self.data.len());
+        let mut filled = 0;
+        for slice in slices {
+            let n = slice.len().min(len - filled);
+            self.data[filled..filled + n].copy_from_slice(&slice[..n]);
+            filled += n;
+            if filled == len {
+                break;
+            }
+        }
+        assert_eq!(filled, len);
+    }
+
     pub(crate) fn new(domain: &Domain, mut data: Vec<u8>, access: u32) -> Result<Self> {
         let access = if access == FI_ATOMIC {
             FI_READ | FI_WRITE
@@ -711,9 +739,11 @@ impl Buffer {
         op: Operation,
         dest: fi_addr_t,
         context: *mut c_void,
+        write_len: Option<usize>,
     ) -> Result<()> {
         let ptr = self.data.as_mut_ptr().cast();
-        let len = self.data.len();
+        let len = write_len.unwrap_or(self.data.len());
+        assert!(len <= self.data.len());
         let desc = self
             .mr
             .as_ref()

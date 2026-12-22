@@ -5,8 +5,8 @@
 //! endpoint. Handles are thread-local.
 //! Convert an [`Endpoint`] using [`Endpoint::into_async`] and
 //! drive its [`CompletionDriver`] alongside the application.
-//! For ordered byte I/O, use [`Endpoint::into_stream`] or
-//! [`Endpoint::into_credit_ring`] and drive the returned [`StreamDriver`] instead.
+//! For ordered byte I/O, use [`Endpoint::into_stream`], [`Endpoint::into_credit_ring`]
+//! or [`Endpoint::into_read_ring`] and drive the returned [`StreamDriver`] instead.
 
 mod atomic;
 mod completion;

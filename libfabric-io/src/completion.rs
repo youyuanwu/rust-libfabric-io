@@ -8,6 +8,7 @@ use libfabric_io_sys::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::poll_fn;
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -23,6 +24,8 @@ pub struct Received {
     pub len: usize,
     /// `Write` means the receive was consumed without modifying its buffer.
     pub cq_data: Option<CqData>,
+    /// Provider-reported RMA byte count for a receive consumed by a WRITE.
+    pub remote_write_len: Option<usize>,
     /// The actual tag of a tagged receive, including bits ignored for matching.
     pub tag: Option<u64>,
     /// Known source peer for reliable datagrams.
@@ -58,11 +61,29 @@ pub enum TrySubmitError<B = Vec<u8>> {
 struct Pending {
     buffer: Buffer,
     direction: u32,
+    pooled: bool,
     done: oneshot::Sender<Result<Received>>,
+}
+
+enum Payload<'a> {
+    Owned(Vec<u8>),
+    Gather(&'a [IoSlice<'a>], usize),
+    Head,
+}
+
+impl Payload<'_> {
+    fn unposted(self) -> Vec<u8> {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Gather(..) | Self::Head => Vec::new(),
+        }
+    }
 }
 
 struct State {
     pending: HashMap<usize, Pending>,
+    write_slots: Vec<Buffer>,
+    head_slot: Option<Buffer>,
     endpoint: Endpoint,
     next_id: usize,
     transmits: usize,
@@ -106,6 +127,8 @@ impl Endpoint {
             write_ready: Event::new(),
             state: RefCell::new(Some(State {
                 pending: HashMap::with_capacity(2 * depth),
+                write_slots: Vec::new(),
+                head_slot: None,
                 endpoint: self,
                 next_id: 1,
                 transmits: 0,
@@ -402,6 +425,44 @@ impl AsyncEndpoint {
         op: Operation,
         output: fn(Received) -> T,
     ) -> std::result::Result<Submitted<T>, TrySubmitError> {
+        self.post_payload(Payload::Owned(data), op, output)
+    }
+
+    pub(crate) fn ring_write(
+        &self,
+        remote: RemoteRegion,
+        offset: usize,
+        slices: &[IoSlice<'_>],
+        len: usize,
+    ) -> std::result::Result<Submitted<()>, TrySubmitError> {
+        let op = if len == 0 {
+            Operation::padding(remote, offset)?
+        } else {
+            Operation::write(
+                remote,
+                offset,
+                len,
+                Some(((offset as u64) << 16) | len as u64),
+            )?
+        };
+        self.post_payload(Payload::Gather(slices, len), op, |_| ())
+    }
+
+    pub(crate) fn ring_head(
+        &self,
+        remote: RemoteRegion,
+    ) -> std::result::Result<Submitted<u32>, TrySubmitError> {
+        self.post_payload(Payload::Head, Operation::read(remote, 0, 4)?, |done| {
+            u32::from_ne_bytes(done.buffer.try_into().unwrap())
+        })
+    }
+
+    fn post_payload<T>(
+        &self,
+        payload: Payload<'_>,
+        op: Operation,
+        output: fn(Received) -> T,
+    ) -> std::result::Result<Submitted<T>, TrySubmitError> {
         let mut guard = self.0.state.borrow_mut();
         let state = guard.as_mut().ok_or(Error::Closed)?;
         let dest = op.validate(&state.endpoint)?;
@@ -412,20 +473,40 @@ impl AsyncEndpoint {
             state.transmits
         };
         if count == state.depth {
-            return Err(TrySubmitError::WouldBlock(data));
+            return Err(TrySubmitError::WouldBlock(payload.unposted()));
         }
         let id = state.next_id;
         state.next_id = id
             .checked_add(1)
             .ok_or(Error::Unexpected("operation ID exhausted"))?;
         let ep = state.endpoint.ep()?.ptr();
-        let buffer = Buffer::new(state.endpoint.domain(), data, direction)?;
+        let domain = state.endpoint.domain();
+        let pooled = !matches!(payload, Payload::Owned(_));
+        let (buffer, write_len) = match payload {
+            Payload::Owned(data) => (Buffer::new(domain, data, direction)?, None),
+            Payload::Gather(slices, len) => {
+                let mut slot = match state.write_slots.pop() {
+                    Some(slot) => slot,
+                    None => Buffer::new(domain, vec![0; crate::stream::READ_WRITE_SIZE], FI_WRITE)?,
+                };
+                slot.gather(slices, len);
+                (slot, Some(len))
+            }
+            Payload::Head => {
+                let slot = match state.head_slot.take() {
+                    Some(slot) => slot,
+                    None => Buffer::new(domain, vec![0; 4], FI_READ)?,
+                };
+                (slot, None)
+            }
+        };
         let (done, result) = oneshot::channel();
         state.pending.insert(
             id,
             Pending {
                 buffer,
                 direction,
+                pooled,
                 done,
             },
         );
@@ -436,20 +517,25 @@ impl AsyncEndpoint {
             .get_mut(&id)
             .expect("operation just registered");
         let posted = unsafe {
-            pending
-                .buffer
-                .post(ep, op, dest, std::ptr::without_provenance_mut(id))
+            pending.buffer.post(
+                ep,
+                op,
+                dest,
+                std::ptr::without_provenance_mut(id),
+                write_len,
+            )
         };
         if let Err(error) = posted {
             let pending = state
                 .pending
                 .remove(&id)
                 .expect("failed post still registered");
-            drop(guard);
             if matches!(error, Error::Fabric { code, .. } if code == FI_EAGAIN as i32) {
+                let data = state.release(pending.buffer, pending.direction, pending.pooled)?;
+                drop(guard);
                 self.0.retry.set(true);
                 self.0.progress.wake();
-                return Err(TrySubmitError::WouldBlock(pending.buffer.into_vec()?));
+                return Err(TrySubmitError::WouldBlock(data));
             }
             return Err(error.into());
         }
@@ -488,6 +574,22 @@ impl Drop for AsyncEndpoint {
     fn drop(&mut self) {
         if Rc::strong_count(&self.0) == 2 {
             self.0.progress.wake();
+        }
+    }
+}
+
+impl State {
+    fn release(&mut self, buffer: Buffer, direction: u32, pooled: bool) -> Result<Vec<u8>> {
+        if !pooled {
+            return buffer.into_vec();
+        }
+        if direction == FI_WRITE {
+            self.write_slots.push(buffer);
+            Ok(Vec::new())
+        } else {
+            let sample = buffer.sample();
+            self.head_slot = Some(buffer);
+            Ok(sample)
         }
     }
 }
@@ -584,9 +686,9 @@ impl CompletionDriver {
                     .remove(&entry.id)
                     .expect("validated operation ID");
                 state.transmits -= usize::from(pending.direction != FI_RECV);
-                drop(guard);
                 let result = entry.result.and_then(|msg| {
-                    let buffer = pending.buffer.into_vec()?;
+                    let buffer =
+                        state.release(pending.buffer, pending.direction, pending.pooled)?;
                     let info = receive_info(&msg, entry.source);
                     let len = if pending.direction == FI_RECV {
                         info.len
@@ -600,10 +702,13 @@ impl CompletionDriver {
                         buffer,
                         len,
                         cq_data: info.cq_data,
+                        remote_write_len: matches!(info.cq_data, Some(CqData::Write(_)))
+                            .then_some(msg.len),
                         tag: info.tag,
                         source: info.source,
                     })
                 });
+                drop(guard);
                 let _ = pending.done.send(result);
                 self.0.capacity.notify(usize::MAX);
             }

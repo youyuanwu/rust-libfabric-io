@@ -1,4 +1,4 @@
-//! Ordered bytes over SEND/RECV messages or a credit-controlled RMA ring.
+//! Ordered bytes over SEND/RECV messages and RMA rings.
 
 #![forbid(unsafe_code)]
 
@@ -15,8 +15,10 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 mod credit;
+mod read;
 
 pub(crate) const FRAME_SIZE: usize = 64 * 1024;
+pub(crate) const READ_WRITE_SIZE: usize = 4096;
 const READ_AHEAD: usize = 8;
 const DRAINED: u8 = 2;
 
@@ -44,12 +46,21 @@ struct State {
     peer_fin: bool,
     released: bool,
     failure: Option<io::ErrorKind>,
+    post_error: Option<Error>,
+}
+
+#[derive(Default)]
+enum Transport {
+    #[default]
+    Messages,
+    Credit(credit::Ring),
+    Read(Box<read::Ring>),
 }
 
 #[derive(Default)]
 struct Shared {
     state: RefCell<State>,
-    ring: Option<credit::Ring>,
+    transport: Transport,
     reader: AtomicWaker,
     writer: AtomicWaker,
     progress: AtomicWaker,
@@ -82,20 +93,39 @@ struct Protocol {
     finished: bool,
 }
 
+async fn receive(ep: &AsyncEndpoint, len: usize) -> Result<crate::Submitted<Received>> {
+    ep.admit(
+        vec![0; len],
+        crate::endpoint::Operation::Recv,
+        std::convert::identity,
+    )
+    .await
+}
+
 impl Endpoint {
     /// Dedicate an ordered, connected message endpoint to byte I/O.
     /// Both peers must use this protocol from the start of the connection.
     pub fn into_stream(self) -> Result<(ByteStream, StreamDriver)> {
-        self.stream(false)
+        self.stream(|_| Ok(Transport::Messages))
     }
 
     /// Dedicate a connected RMA endpoint to a credit-controlled byte ring.
     /// Both peers must select this transport and drive setup concurrently.
     pub fn into_credit_ring(self) -> Result<(ByteStream, StreamDriver)> {
-        self.stream(true)
+        self.stream(|ep| credit::Ring::new(ep).map(Transport::Credit))
     }
 
-    fn stream(mut self, credit_ring: bool) -> Result<(ByteStream, StreamDriver)> {
+    /// Pipeline WRITEs while sampling the peer's consumed head with one READ.
+    /// Requires coherent RDMA CM InfiniBand RC, untorn aligned four-byte
+    /// remote reads and matching native byte order. TCP is not supported.
+    pub fn into_read_ring(self) -> Result<(ByteStream, StreamDriver)> {
+        self.stream(|ep| Ok(Transport::Read(Box::new(read::Ring::new(ep)?))))
+    }
+
+    fn stream(
+        mut self,
+        prepare: impl FnOnce(&mut Self) -> Result<Transport>,
+    ) -> Result<(ByteStream, StreamDriver)> {
         let role = self.stream_role.ok_or(Error::Unsupported(
             "streams require an ordered FI_EP_MSG endpoint with 64 KiB messages",
         ))?;
@@ -104,16 +134,20 @@ impl Endpoint {
                 "stream endpoint has published regions",
             ));
         }
-        let ring = credit_ring
-            .then(|| credit::Ring::new(&mut self))
-            .transpose()?;
-        let depth = if credit_ring { credit::DEPTH } else { 1 };
+        let transport = prepare(&mut self)?;
+        let depth = match transport {
+            Transport::Messages => 1,
+            Transport::Credit(_) => credit::DEPTH,
+            Transport::Read(_) => read::DEPTH,
+        };
         let (endpoint, completions) = self.into_async(depth)?;
         let shared = Rc::new(Shared {
-            ring,
+            transport,
             ..Shared::default()
         });
-        shared.state.borrow_mut().output = Some(Vec::with_capacity(FRAME_SIZE));
+        if !matches!(shared.transport, Transport::Read(_)) {
+            shared.state.borrow_mut().output = Some(Vec::with_capacity(FRAME_SIZE));
+        }
         let protocol = Protocol {
             shared: shared.clone(),
             endpoint,
@@ -151,7 +185,14 @@ impl Protocol {
                 // The two protocol loops share this task; application I/O wakes it directly.
                 self.shared.progress.register(cx.waker());
                 if self.shared.state.borrow().failure.is_some() {
-                    return Poll::Ready(Err(Error::Closed));
+                    let error = self
+                        .shared
+                        .state
+                        .borrow_mut()
+                        .post_error
+                        .take()
+                        .unwrap_or(Error::Closed);
+                    return Poll::Ready(Err(error));
                 }
                 work.as_mut().poll(cx)
             })
@@ -170,8 +211,10 @@ impl Protocol {
     }
 
     async fn exchange(&self) -> Result<()> {
-        if let Some(ring) = &self.shared.ring {
-            return ring.exchange(self).await;
+        match &self.shared.transport {
+            Transport::Credit(ring) => return ring.exchange(self).await,
+            Transport::Read(ring) => return ring.exchange(self).await,
+            Transport::Messages => {}
         }
         try_join(self.receive(), self.send()).await?;
         // FIN is an empty SEND. Only after both FINs is the one-byte marker control data.
@@ -304,8 +347,12 @@ impl ByteStream {
         match msg {
             Frame::Message(msg) => dst.copy_from_slice(&msg.buffer[state.offset..state.offset + n]),
             Frame::Slot { offset, .. } => {
-                let ring = self.0.ring.as_ref().expect("slot belongs to a ring");
-                if let Err(error) = ring.memory.copy_into(offset + state.offset, dst) {
+                let memory = match &self.0.transport {
+                    Transport::Credit(ring) => &ring.memory,
+                    Transport::Read(ring) => &ring.memory,
+                    Transport::Messages => unreachable!("slot belongs to a ring"),
+                };
+                if let Err(error) = memory.copy_into(offset + state.offset, dst) {
                     drop(state);
                     self.0.fail(error.kind());
                     return Poll::Ready(Err(error));
@@ -316,7 +363,13 @@ impl ByteStream {
         if state.offset == len {
             match state.readable.pop_front().unwrap() {
                 Frame::Message(msg) => state.spare.push(msg.buffer),
-                Frame::Slot { .. } => state.consumed = state.consumed.wrapping_add(1),
+                Frame::Slot { .. } => {
+                    if let Transport::Read(ring) = &self.0.transport {
+                        ring.release(&state);
+                    } else {
+                        state.consumed = state.consumed.wrapping_add(1);
+                    }
+                }
             }
             state.offset = 0;
             drop(state);
@@ -333,6 +386,10 @@ impl ByteStream {
         let mut state = self.0.state.borrow_mut();
         if state.sealed || state.failure.is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if let Transport::Read(ring) = &self.0.transport {
+            drop(state);
+            return ring.poll_write(&self.0, cx, slices);
         }
         let Some(buf) = state.output.as_mut().filter(|buf| buf.is_empty()) else {
             return Poll::Pending;
@@ -362,7 +419,11 @@ impl ByteStream {
             self.0.progress.wake();
             return Poll::Pending;
         }
-        if state.fin_sent || (!state.sealed && state.output.as_ref().is_some_and(Vec::is_empty)) {
+        let flushed = match &self.0.transport {
+            Transport::Read(ring) => ring.flushed(),
+            _ => state.output.as_ref().is_some_and(Vec::is_empty),
+        };
+        if state.fin_sent || (!state.sealed && flushed) {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
@@ -378,6 +439,9 @@ impl Drop for ByteStream {
             state.sealed = true;
             state.consumed = state.consumed.wrapping_add(state.readable.len() as u32);
             state.readable.clear();
+            if let Transport::Read(ring) = &self.0.transport {
+                ring.release(&state);
+            }
         }
         self.0.progress.wake();
     }

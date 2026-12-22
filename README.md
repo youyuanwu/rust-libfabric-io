@@ -201,6 +201,43 @@ published payload or guarantees a snapshot if the peer overwrites it.
 The [registration retirement assumptions](#remote-memory-access) still
 apply. Tested on loopback TCP and software RXE, not physical adapters.
 
+## Pipelined read-ring streams
+
+Use RMA discovery and `endpoint.into_read_ring()?` on both ends of a fresh
+RDMA CM InfiniBand RC connection. Drive the returned `StreamDriver` as in
+the SEND/RECV example. A write waits for setup, then gathers up to 4096
+bytes directly into a reusable registered send slot and posts a WRITE with
+CQ data. A pending write retains no caller bytes. `flush` waits for local
+WRITE completions, not peer consumption.
+
+This mode requires Linux x86-64 or AArch64, matching native byte order,
+virtual-address MRs, ordered WRITEs and SEND-after-WRITE, strict receive
+ordering, 32-bit `FI_RX_CQ_DATA` notifications and depth 45 or greater.
+It assumes coherent, **untorn aligned four-byte remote READs** during CPU
+updates. Libfabric has no capability bit for this property. The sender
+rejects samples outside the ring or between record boundaries, but cannot
+detect a torn value that looks like a valid boundary. Tested on RXE, not
+physical adapters. TCP is rejected; use the credit ring there instead.
+
+- The `LFR1` token contains a native-endian `u32` value of 1 and two
+  25-byte descriptors: a write-only 64 KiB payload ring and a separate
+  read-only eight-byte control region. Each peer posts the token receive
+  and 44 notification receives before sending its token.
+- The WRITE notification encodes `offset << 16 | length`. A zero-length
+  WRITE skips the remaining suffix on wrap. The reader copies out of the
+  registered ring as above and publishes the consumed head at control
+  offset zero only across fully released records, including padding.
+- The sender reserves a one-byte gap and 128 extra bytes. It pipelines
+  WRITEs while one four-byte head READ is outstanding, refreshing on byte
+  pressure or when fewer than two more equal-sized payloads would fit.
+  The 43-entry pipeline reserves space for padding, data and a READ.
+  When this guard blocks a write, a head READ also provides a wakeup even
+  if the head hasn't moved. There are no credit messages or polling timers.
+- Shutdown drains accepted WRITEs and the outstanding READ before sending
+  a plain one-byte FIN (`0x01`). After both FINs the acceptor publishes
+  `u32::MAX` at control offset four. The connector reads that READY word
+  before disconnecting. EOF and local write shutdown do not wait for READY.
+
 ## Tagged messages
 
 Use `FabricInfo::for_listen_tagged` and `FabricInfo::for_connect_tagged` for

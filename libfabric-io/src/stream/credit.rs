@@ -1,12 +1,10 @@
 //! One ordered WRITE-with-data lane for payloads and controls. Mixing SENDs
 //! and WRITEs after setup would split events across two queues on TCP.
 
-use super::{FRAME_SIZE, Frame, Protocol, Role};
+use super::{FRAME_SIZE, Frame, Protocol, Role, receive};
 use crate::endpoint::Operation;
 use crate::rma::RingMemory;
-use crate::{
-    AsyncEndpoint, CqData, Endpoint, Error, Received, RemoteAccess, RemoteRegion, Result, Submitted,
-};
+use crate::{CqData, Endpoint, Error, Received, RemoteAccess, RemoteRegion, Result, Submitted};
 use futures_util::future::{try_join, try_join3};
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -83,11 +81,6 @@ impl Ring {
             Role::Acceptor => Ok(()),
         }
     }
-}
-
-async fn receive(ep: &AsyncEndpoint, len: usize) -> Result<Submitted<Received>> {
-    ep.admit(vec![0; len], Operation::Recv, std::convert::identity)
-        .await
 }
 
 struct Link<'a> {
