@@ -280,8 +280,18 @@ verbs `rdma-io` rings:
   sends DRAINED, the acceptor replies with DRAINED, and the connector
   disconnects. Unread slots remain available after successful retirement.
 
-Requires Linux x86-64 or AArch64, ordered connected RMA, strict receive
-completion ordering, at least four bytes of CQ data and queue depth 19.
+Requires Linux x86-64 or AArch64, ordered connected RMA, at least four
+bytes of CQ data and queue depth 19. On RDMA CM InfiniBand RC with
+`FI_RX_CQ_DATA`, both rings consume receive slots in posting order, even
+when completions arrive out of order. This path does not require the
+deprecated `FI_ORDER_STRICT` completion attribute. Other paths, including
+unsolicited TCP notifications, still require strict receive completion order.
+
+Both rings were tested on RXE and Azure MANA with libfabric 1.17 and 2.1.
+On MANA, FD polling also needs the independent
+[rdma-core idle CQ rearm fix](https://github.com/linux-rdma/rdma-core/commit/2e9811b6e7feaa33db8b65ca652a6cbccbe7ce11)
+on both hosts. Busy polling does not use CQ notifications.
+
 The library holds its own heap allocation through each checked copy into
 the caller's buffer. TCP uses Linux `process_vm_readv` on the **current
 process** because a provider thread may be writing concurrently. Restricting
@@ -289,7 +299,7 @@ that syscall can cause reads to fail. RDMA CM InfiniBand RC assumes coherent
 device or kernel writes and uses volatile loads. Neither path borrows the
 published payload or guarantees a snapshot if the peer overwrites it.
 The [registration retirement assumptions](#remote-memory-access) still
-apply. Tested on loopback TCP and software RXE, not physical adapters.
+apply.
 
 ## Pipelined read-ring streams
 
@@ -301,13 +311,13 @@ CQ data. A pending write retains no caller bytes. `flush` waits for local
 WRITE completions, not peer consumption.
 
 This mode requires Linux x86-64 or AArch64, matching native byte order,
-virtual-address MRs, ordered WRITEs and SEND-after-WRITE, strict receive
-ordering, 32-bit `FI_RX_CQ_DATA` notifications and depth 45 or greater.
+virtual-address MRs, ordered WRITEs and SEND-after-WRITE, 32-bit
+`FI_RX_CQ_DATA` notifications on preposted receives and depth 45 or greater.
 It assumes coherent, **untorn aligned four-byte remote READs** during CPU
 updates. Libfabric has no capability bit for this property. The sender
 rejects samples outside the ring or between record boundaries, but cannot
-detect a torn value that looks like a valid boundary. Tested on RXE, not
-physical adapters. TCP is rejected; use the credit ring there instead.
+detect a torn value that looks like a valid boundary. TCP is rejected;
+use the credit ring there instead.
 
 - The `LFR1` token contains a native-endian `u32` value of 1 and two
   25-byte descriptors: a write-only 64 KiB payload ring and a separate
