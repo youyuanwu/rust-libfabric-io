@@ -2,16 +2,18 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{AsyncEndpoint, CompletionDriver, Endpoint, Error, Received, Result};
+use crate::completion::Slot;
+use crate::endpoint::Operation;
+use crate::threading::Access;
+use crate::{AsyncEndpoint, CompletionDriver, Endpoint, Error, Local, Received, Result, Threading};
 use futures_io::{AsyncRead, AsyncWrite};
 use futures_util::future::try_join;
 use futures_util::task::AtomicWaker;
-use std::cell::RefCell;
+use libfabric_io_sys::{FI_RECV, FI_SEND, FI_WRITE};
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::pin::{Pin, pin};
-use std::rc::Rc;
 use std::task::{Context, Poll};
 
 mod credit;
@@ -19,7 +21,7 @@ mod read;
 
 pub(crate) const FRAME_SIZE: usize = 64 * 1024;
 pub(crate) const READ_WRITE_SIZE: usize = 4096;
-const READ_AHEAD: usize = 8;
+const WINDOW: usize = 8;
 const DRAINED: u8 = 2;
 
 #[derive(Clone, Copy)]
@@ -28,19 +30,22 @@ pub(crate) enum Role {
     Acceptor,
 }
 
-enum Frame {
-    Message(Received),
+enum Frame<M: Threading> {
+    Message(Slot<M>),
     Slot { offset: usize, len: usize },
 }
 
 #[derive(Default)]
-struct State {
-    readable: VecDeque<Frame>,
-    spare: Vec<Vec<u8>>,
+struct State<M: Threading> {
+    readable: VecDeque<Frame<M>>,
+    spare: Vec<Slot<M>>,
     offset: usize,
     consumed: u32,
+    read_tail: usize,
     // Empty means writable, nonempty means queued, None means posted.
-    output: Option<Vec<u8>>,
+    output: Option<Slot<M>>,
+    send_spares: Vec<Slot<M>>,
+    sending: bool,
     sealed: bool,
     fin_sent: bool,
     peer_fin: bool,
@@ -49,57 +54,71 @@ struct State {
     post_error: Option<Error>,
 }
 
-#[derive(Default)]
-enum Transport {
-    #[default]
+enum Transport<M: Threading> {
     Messages,
     Credit(credit::Ring),
-    Read(Box<read::Ring>),
+    Read(Box<read::Ring<M>>),
 }
 
-#[derive(Default)]
-struct Shared {
-    state: RefCell<State>,
-    transport: Transport,
+struct Shared<M: Threading> {
+    state: M::Lock<State<M>>,
+    transport: Transport<M>,
     reader: AtomicWaker,
     writer: AtomicWaker,
     progress: AtomicWaker,
 }
 
-impl Shared {
+impl<M: Threading> Shared<M> {
     fn fail(&self, kind: io::ErrorKind) {
-        self.state.borrow_mut().failure.get_or_insert(kind);
+        self.state.access().failure.get_or_insert(kind);
         self.reader.wake();
         self.writer.wake();
         self.progress.wake();
     }
 }
 
-/// A thread-local, full-duplex byte stream. Drive its [`StreamDriver`] concurrently.
+/// A full-duplex byte stream. Drive its [`StreamDriver`] concurrently.
 /// Dropping the stream seals writes and discards unread bytes; it does not abort.
-pub struct ByteStream(Rc<Shared>);
+pub struct ByteStream<M: Threading = Local>(M::Ptr<Shared<M>>);
 
 /// Owns protocol progress and completion polling, including after the stream is dropped.
 #[must_use = "drive run() or run_tokio() alongside stream I/O"]
-pub struct StreamDriver {
-    protocol: Protocol,
-    completions: CompletionDriver,
+pub struct StreamDriver<M: Threading = Local> {
+    protocol: Protocol<M>,
+    completions: CompletionDriver<M>,
 }
 
-struct Protocol {
-    shared: Rc<Shared>,
-    endpoint: AsyncEndpoint,
+struct Protocol<M: Threading> {
+    shared: M::Ptr<Shared<M>>,
+    endpoint: AsyncEndpoint<M>,
     role: Role,
     finished: bool,
 }
 
-async fn receive(ep: &AsyncEndpoint, len: usize) -> Result<crate::Submitted<Received>> {
+async fn receive<M: Threading>(
+    ep: &AsyncEndpoint<M>,
+    len: usize,
+) -> Result<crate::Submitted<Received, M>> {
     ep.admit(
         vec![0; len],
         crate::endpoint::Operation::Recv,
         std::convert::identity,
     )
     .await
+}
+
+async fn prepost<M: Threading>(
+    ep: &AsyncEndpoint<M>,
+    count: usize,
+    len: usize,
+) -> Result<VecDeque<Slot<M>>> {
+    let mut posted = VecDeque::with_capacity(count);
+    for _ in 0..count {
+        let mut slot = ep.slot(len, FI_RECV)?;
+        slot.post(ep, Operation::Recv).await?;
+        posted.push_back(slot);
+    }
+    Ok(posted)
 }
 
 impl Endpoint {
@@ -122,10 +141,31 @@ impl Endpoint {
         self.stream(|ep| Ok(Transport::Read(Box::new(read::Ring::new(ep)?))))
     }
 
-    fn stream(
+    /// Like [`Self::into_stream`], with a movable stream and driver.
+    pub fn into_shared_stream(
+        self,
+    ) -> Result<(ByteStream<crate::Shared>, StreamDriver<crate::Shared>)> {
+        self.stream(|_| Ok(Transport::Messages))
+    }
+
+    /// Like [`Self::into_credit_ring`], with a movable stream and driver.
+    pub fn into_shared_credit_ring(
+        self,
+    ) -> Result<(ByteStream<crate::Shared>, StreamDriver<crate::Shared>)> {
+        self.stream(|ep| credit::Ring::new(ep).map(Transport::Credit))
+    }
+
+    /// Like [`Self::into_read_ring`], with a movable stream and driver.
+    pub fn into_shared_read_ring(
+        self,
+    ) -> Result<(ByteStream<crate::Shared>, StreamDriver<crate::Shared>)> {
+        self.stream(|ep| Ok(Transport::Read(Box::new(read::Ring::new(ep)?))))
+    }
+
+    fn stream<M: Threading>(
         mut self,
-        prepare: impl FnOnce(&mut Self) -> Result<Transport>,
-    ) -> Result<(ByteStream, StreamDriver)> {
+        prepare: impl FnOnce(&mut Self) -> Result<Transport<M>>,
+    ) -> Result<(ByteStream<M>, StreamDriver<M>)> {
         let role = self.stream_role.ok_or(Error::Unsupported(
             "streams require an ordered FI_EP_MSG endpoint with 64 KiB messages",
         ))?;
@@ -136,18 +176,37 @@ impl Endpoint {
         }
         let transport = prepare(&mut self)?;
         let depth = match transport {
-            Transport::Messages => 1,
+            Transport::Messages => WINDOW.min(self.max_async_depth()),
             Transport::Credit(_) => credit::DEPTH,
             Transport::Read(_) => read::DEPTH,
         };
-        let (endpoint, completions) = self.into_async(depth)?;
-        let shared = Rc::new(Shared {
-            transport,
-            ..Shared::default()
-        });
-        if !matches!(shared.transport, Transport::Read(_)) {
-            shared.state.borrow_mut().output = Some(Vec::with_capacity(FRAME_SIZE));
+        let (endpoint, completions) = self.into_mode::<M>(depth)?;
+        let mut state = State::<M>::default();
+        let direction = match transport {
+            Transport::Messages => {
+                for _ in 0..depth {
+                    state.spare.push(endpoint.slot(FRAME_SIZE, FI_RECV)?);
+                }
+                Some(FI_SEND)
+            }
+            Transport::Credit(_) => Some(FI_WRITE),
+            Transport::Read(_) => None,
+        };
+        if let Some(direction) = direction {
+            for _ in 0..depth.min(WINDOW) {
+                let mut slot = endpoint.slot(FRAME_SIZE, direction)?;
+                slot.clear();
+                state.send_spares.push(slot);
+            }
+            state.output = state.send_spares.pop();
         }
+        let shared = M::Ptr::from(Shared::<M> {
+            transport,
+            state: M::Lock::from(state),
+            reader: AtomicWaker::new(),
+            writer: AtomicWaker::new(),
+            progress: AtomicWaker::new(),
+        });
         let protocol = Protocol {
             shared: shared.clone(),
             endpoint,
@@ -164,7 +223,7 @@ impl Endpoint {
     }
 }
 
-impl StreamDriver {
+impl<M: Threading> StreamDriver<M> {
     /// Run with runtime-independent busy polling.
     pub async fn run(self) -> Result<()> {
         self.protocol.drive(self.completions.run()).await
@@ -177,18 +236,18 @@ impl StreamDriver {
     }
 }
 
-impl Protocol {
+impl<M: Threading> Protocol<M> {
     async fn drive(mut self, completions: impl Future<Output = Result<()>>) -> Result<()> {
         let result = {
             let mut work = pin!(try_join(completions, self.exchange()));
             poll_fn(|cx| {
                 // The two protocol loops share this task; application I/O wakes it directly.
                 self.shared.progress.register(cx.waker());
-                if self.shared.state.borrow().failure.is_some() {
+                if self.shared.state.access().failure.is_some() {
                     let error = self
                         .shared
                         .state
-                        .borrow_mut()
+                        .access()
                         .post_error
                         .take()
                         .unwrap_or(Error::Closed);
@@ -216,18 +275,25 @@ impl Protocol {
             Transport::Read(ring) => return ring.exchange(self).await,
             Transport::Messages => {}
         }
-        try_join(self.receive(), self.send()).await?;
+        let (ack, ()) = try_join(self.receive(), self.send()).await?;
         // FIN is an empty SEND. Only after both FINs is the one-byte marker control data.
         match self.role {
             Role::Acceptor => {
-                self.endpoint.send(vec![DRAINED]).await?;
+                // A peer may disconnect in the same CQ sweep as this send's
+                // completion. Only unused preposted receives remain then.
                 self.endpoint.watch_disconnect();
+                self.endpoint.send(vec![DRAINED]).await?;
                 Ok(())
             }
             Role::Connector => {
-                let ack = self.endpoint.recv(vec![0; 1]).await?;
+                let mut slot = ack.expect("connector reserved the next receive");
+                let (ack, _) = slot.wait().await?;
+                let mut marker = [0];
+                if ack.len == 1 {
+                    slot.copy_into(0, &mut marker);
+                }
                 if ack.len != 1
-                    || ack.buffer[0] != DRAINED
+                    || marker[0] != DRAINED
                     || ack.cq_data.is_some()
                     || ack.tag.is_some()
                 {
@@ -238,73 +304,125 @@ impl Protocol {
         }
     }
 
-    async fn receive(&self) -> Result<()> {
+    async fn receive(&self) -> Result<Option<Slot<M>>> {
+        let mut posted = VecDeque::with_capacity(WINDOW);
         loop {
-            let buffer = poll_fn(|_| {
-                let mut state = self.shared.state.borrow_mut();
-                if state.readable.len() == READ_AHEAD {
-                    return Poll::Pending;
+            let (mut slot, received) = poll_fn(|cx| {
+                loop {
+                    let spare = self.shared.state.access().spare.pop();
+                    let Some(mut slot) = spare else { break };
+                    if !slot.post_or_retry(&self.endpoint, Operation::Recv, cx)? {
+                        self.shared.state.access().spare.push(slot);
+                        break;
+                    }
+                    posted.push_back(slot);
                 }
-                Poll::Ready(state.spare.pop().unwrap_or_else(|| vec![0; FRAME_SIZE]))
+                let Some(first) = posted.front_mut() else {
+                    return Poll::Pending;
+                };
+                let (info, _) = std::task::ready!(first.poll())?;
+                Poll::Ready(Result::Ok((posted.pop_front().unwrap(), info)))
             })
-            .await;
-            let received = self.endpoint.recv(buffer).await?;
+            .await?;
             if received.cq_data.is_some() || received.tag.is_some() {
                 return Err(Error::Unexpected("non-plain stream message"));
             }
-            let fin = received.len == 0;
+            if received.len == 0 {
+                self.shared.state.access().peer_fin = true;
+                self.shared.reader.wake();
+                // DRAINED may already have landed in the next posted receive.
+                if matches!(self.role, Role::Connector) {
+                    if let Some(ack) = posted.pop_front() {
+                        return Ok(Some(ack));
+                    }
+                    slot.post(&self.endpoint, Operation::Recv).await?;
+                    return Ok(Some(slot));
+                }
+                return Ok(None);
+            }
             {
-                let mut state = self.shared.state.borrow_mut();
-                if fin {
-                    state.peer_fin = true;
-                } else if state.released {
-                    state.spare.push(received.buffer);
+                let mut state = self.shared.state.access();
+                if state.released {
+                    state.spare.push(slot);
                 } else {
-                    state.readable.push_back(Frame::Message(received));
+                    state.readable.push_back(Frame::Message(slot));
                 }
             }
             self.shared.reader.wake();
-            if fin {
-                return Ok(());
-            }
         }
     }
 
-    async fn next_output(&self) -> Vec<u8> {
-        poll_fn(|_| {
-            let mut state = self.shared.state.borrow_mut();
-            if !state.sealed && state.output.as_ref().is_some_and(Vec::is_empty) {
-                return Poll::Pending;
+    // One application-facing slot; rotate it on admission, not completion.
+    // A sealed stream only hands the FIN slot back after all payloads retire.
+    async fn payloads(
+        &self,
+        mut post: impl FnMut(&mut Slot<M>, &mut Context<'_>) -> Result<bool>,
+    ) -> Result<Slot<M>> {
+        let mut posted = VecDeque::<Slot<M>>::with_capacity(WINDOW);
+        poll_fn(|cx| {
+            let mut state = self.shared.state.access();
+            let mut wake = false;
+            while let Some(first) = posted.front_mut() {
+                let Poll::Ready(done) = first.poll() else {
+                    break;
+                };
+                done?;
+                let mut slot = posted.pop_front().unwrap();
+                slot.clear();
+                state.send_spares.push(slot);
+                wake = true;
             }
-            Poll::Ready(state.output.take().expect("no concurrent stream send"))
+            state.sending = !posted.is_empty();
+            if state.output.is_none() {
+                state.output = state.send_spares.pop();
+            }
+            let Some(mut slot) = state.output.take() else {
+                return Poll::Pending;
+            };
+            if slot.len() == 0 {
+                if state.sealed && posted.is_empty() {
+                    return Poll::Ready(Ok(slot));
+                }
+                state.output = Some(slot);
+                drop(state);
+            } else {
+                drop(state);
+                let accepted = post(&mut slot, cx)?;
+                let mut state = self.shared.state.access();
+                if accepted {
+                    posted.push_back(slot);
+                    state.sending = true;
+                    state.output = state.send_spares.pop();
+                    wake = state.output.is_some();
+                } else {
+                    state.output = Some(slot);
+                }
+            }
+            if wake {
+                self.shared.writer.wake();
+            }
+            Poll::Pending
         })
         .await
     }
 
-    fn sent(&self, mut buffer: Vec<u8>, fin: bool) {
-        buffer.clear();
-        {
-            let mut state = self.shared.state.borrow_mut();
-            state.output = Some(buffer);
-            state.fin_sent = fin;
-        }
+    fn sent_fin(&self) {
+        self.shared.state.access().fin_sent = true;
         self.shared.writer.wake();
     }
 
     async fn send(&self) -> Result<()> {
-        loop {
-            let buffer = self.next_output().await;
-            let fin = buffer.is_empty();
-            let buffer = self.endpoint.send(buffer).await?;
-            self.sent(buffer, fin);
-            if fin {
-                return Ok(());
-            }
-        }
+        let mut fin = self
+            .payloads(|slot, cx| slot.post_or_retry(&self.endpoint, Operation::Send(None), cx))
+            .await?;
+        fin.post(&self.endpoint, Operation::Send(None)).await?;
+        fin.wait().await?;
+        self.sent_fin();
+        Ok(())
     }
 }
 
-impl Drop for Protocol {
+impl<M: Threading> Drop for Protocol<M> {
     fn drop(&mut self) {
         if !self.finished {
             self.shared.fail(io::ErrorKind::ConnectionAborted);
@@ -312,7 +430,7 @@ impl Drop for Protocol {
     }
 }
 
-impl ByteStream {
+impl<M: Threading> ByteStream<M> {
     /// Stop both directions without waiting for FIN. The driver performs teardown.
     pub fn abort(&self) {
         self.0.fail(io::ErrorKind::ConnectionAborted);
@@ -328,7 +446,7 @@ impl ByteStream {
             return Poll::Ready(Ok(0));
         }
         self.0.reader.register(cx.waker());
-        let mut state = self.0.state.borrow_mut();
+        let mut state = self.0.state.access();
         let Some(msg) = state.readable.front() else {
             return if state.peer_fin {
                 Poll::Ready(Ok(0))
@@ -339,13 +457,13 @@ impl ByteStream {
             };
         };
         let len = match msg {
-            Frame::Message(msg) => msg.len,
+            Frame::Message(msg) => msg.len(),
             Frame::Slot { len, .. } => *len,
         };
         let n = capacity.min(len - state.offset);
         let dst = destination(n);
         match msg {
-            Frame::Message(msg) => dst.copy_from_slice(&msg.buffer[state.offset..state.offset + n]),
+            Frame::Message(msg) => msg.copy_into(state.offset, dst),
             Frame::Slot { offset, .. } => {
                 let memory = match &self.0.transport {
                     Transport::Credit(ring) => &ring.memory,
@@ -362,7 +480,7 @@ impl ByteStream {
         state.offset += n;
         if state.offset == len {
             match state.readable.pop_front().unwrap() {
-                Frame::Message(msg) => state.spare.push(msg.buffer),
+                Frame::Message(msg) => state.spare.push(msg),
                 Frame::Slot { .. } => {
                     if let Transport::Read(ring) = &self.0.transport {
                         ring.release(&state);
@@ -383,7 +501,7 @@ impl ByteStream {
             return Poll::Ready(Ok(0));
         }
         self.0.writer.register(cx.waker());
-        let mut state = self.0.state.borrow_mut();
+        let mut state = self.0.state.access();
         if state.sealed || state.failure.is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -391,17 +509,15 @@ impl ByteStream {
             drop(state);
             return ring.poll_write(&self.0, cx, slices);
         }
-        let Some(buf) = state.output.as_mut().filter(|buf| buf.is_empty()) else {
+        let Some(buf) = state.output.as_mut().filter(|buf| buf.len() == 0) else {
             return Poll::Pending;
         };
-        for slice in slices {
-            let size = slice.len().min(FRAME_SIZE - buf.len());
-            buf.extend_from_slice(&slice[..size]);
-            if buf.len() == FRAME_SIZE {
-                break;
-            }
-        }
-        let n = buf.len();
+        let n = slices
+            .iter()
+            .map(|s| s.len())
+            .fold(0, usize::saturating_add)
+            .min(FRAME_SIZE);
+        buf.gather(slices, n);
         drop(state);
         self.0.progress.wake();
         Poll::Ready(Ok(n))
@@ -409,7 +525,7 @@ impl ByteStream {
 
     fn poll_drain(&self, cx: &mut Context<'_>, shutdown: bool) -> Poll<io::Result<()>> {
         self.0.writer.register(cx.waker());
-        let mut state = self.0.state.borrow_mut();
+        let mut state = self.0.state.access();
         if state.failure.is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -421,7 +537,7 @@ impl ByteStream {
         }
         let flushed = match &self.0.transport {
             Transport::Read(ring) => ring.flushed(),
-            _ => state.output.as_ref().is_some_and(Vec::is_empty),
+            _ => !state.sending && state.output.as_ref().is_some_and(|slot| slot.len() == 0),
         };
         if state.fin_sent || (!state.sealed && flushed) {
             Poll::Ready(Ok(()))
@@ -431,14 +547,18 @@ impl ByteStream {
     }
 }
 
-impl Drop for ByteStream {
+impl<M: Threading> Drop for ByteStream<M> {
     fn drop(&mut self) {
         {
-            let mut state = self.0.state.borrow_mut();
+            let mut state = self.0.state.access();
             state.released = true;
             state.sealed = true;
             state.consumed = state.consumed.wrapping_add(state.readable.len() as u32);
-            state.readable.clear();
+            while let Some(frame) = state.readable.pop_front() {
+                if let Frame::Message(slot) = frame {
+                    state.spare.push(slot);
+                }
+            }
             if let Transport::Read(ring) = &self.0.transport {
                 ring.release(&state);
             }
@@ -447,7 +567,7 @@ impl Drop for ByteStream {
     }
 }
 
-impl AsyncRead for ByteStream {
+impl<M: Threading> AsyncRead for ByteStream<M> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -457,7 +577,7 @@ impl AsyncRead for ByteStream {
     }
 }
 
-impl AsyncWrite for ByteStream {
+impl<M: Threading> AsyncWrite for ByteStream<M> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -484,7 +604,7 @@ impl AsyncWrite for ByteStream {
 }
 
 #[cfg(feature = "tokio")]
-impl tokio::io::AsyncRead for ByteStream {
+impl<M: Threading> tokio::io::AsyncRead for ByteStream<M> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -496,7 +616,7 @@ impl tokio::io::AsyncRead for ByteStream {
 }
 
 #[cfg(feature = "tokio")]
-impl tokio::io::AsyncWrite for ByteStream {
+impl<M: Threading> tokio::io::AsyncWrite for ByteStream<M> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

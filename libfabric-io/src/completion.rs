@@ -1,21 +1,23 @@
 use crate::endpoint::{Buffer, Operation};
-use crate::queue::{CqData, WriteQueue, receive_info};
+use crate::queue::{Batch, CqData, WriteQueue, receive_info};
+use crate::threading::Access;
 use crate::{Endpoint, Error, ExportedRegion, RemoteAccess, RemoteRegion, Result};
+use crate::{Local, Shared, Threading};
 use event_listener::Event;
 use futures_channel::oneshot;
 use futures_util::task::AtomicWaker;
 use libfabric_io_sys::*;
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::poll_fn;
-use std::io::IoSlice;
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 
+mod slot;
 #[cfg(feature = "tokio")]
 mod tokio_fd;
+pub(crate) use slot::Slot;
 
 /// The original receive allocation and the length of the received message.
 #[derive(Debug)]
@@ -34,13 +36,13 @@ pub struct Received {
 
 /// A posted operation. Dropping the ticket detaches the waiter, not the buffer.
 #[must_use = "dropping the ticket detaches the operation"]
-pub struct Submitted<T> {
+pub struct Submitted<T, M: Threading = Local> {
     result: oneshot::Receiver<Result<Received>>,
     output: fn(Received) -> T,
-    _endpoint: AsyncEndpoint,
+    _endpoint: AsyncEndpoint<M>,
 }
 
-impl<T> Future for Submitted<T> {
+impl<T, M: Threading> Future for Submitted<T, M> {
     type Output = Result<T>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -58,55 +60,83 @@ pub enum TrySubmitError<B = Vec<u8>> {
     Failed(#[from] Error),
 }
 
-struct Pending {
-    buffer: Buffer,
+struct Pending<M: Threading> {
+    work: Work<M>,
     direction: u32,
-    pooled: bool,
-    done: oneshot::Sender<Result<Received>>,
 }
 
-enum Payload<'a> {
+enum Work<M: Threading> {
+    Owned(Buffer, oneshot::Sender<Result<Received>>),
+    Slot(Slot<M>),
+}
+
+enum Payload<'a, M: Threading> {
     Owned(Vec<u8>),
-    Gather(&'a [IoSlice<'a>], usize),
-    Head,
+    Slot(&'a mut Slot<M>),
 }
 
-impl Payload<'_> {
+impl<M: Threading> Payload<'_, M> {
     fn unposted(self) -> Vec<u8> {
         match self {
             Self::Owned(bytes) => bytes,
-            Self::Gather(..) | Self::Head => Vec::new(),
+            Self::Slot(_) => Vec::new(),
         }
     }
 }
 
-struct State {
-    pending: HashMap<usize, Pending>,
-    write_slots: Vec<Buffer>,
-    head_slot: Option<Buffer>,
+struct State<M: Threading> {
+    pending: HashMap<usize, Pending<M>>,
     endpoint: Endpoint,
     next_id: usize,
     transmits: usize,
     depth: usize,
+    retry: bool,
+    watch_disconnect: bool,
+    no_handles: bool,
 }
 
-struct Shared {
-    state: RefCell<Option<State>>,
-    writes: RefCell<WriteQueue>,
+// SAFETY: into_mode checks the actual domain before creating State<Shared>.
+// All endpoint, queue, AV and MR handles belong to this FI_THREAD_SAFE
+// domain. Only the fabric and export receipts have outside owners (Arc).
+// The mutex serializes posts, CQ dispatch, key allocation and retirement.
+// Neither raw handles nor references into State escape the guard.
+unsafe impl Send for State<Shared> {}
+
+struct Core<M: Threading> {
+    state: M::Lock<Option<State<M>>>,
+    writes: M::Lock<WriteQueue>,
     write_ready: Event,
     progress: AtomicWaker,
     capacity: Event,
-    retry: Cell<bool>,
-    watch_disconnect: Cell<bool>,
 }
 
-/// Cloneable, thread-local direct submission handle.
+// The driver owns the core but not a handle. Only the final handle/ticket
+// runs this destructor, including when two workers drop clones concurrently.
+struct Handles<M: Threading>(M::Ptr<Core<M>>);
+
+impl<M: Threading> Deref for Handles<M> {
+    type Target = Core<M>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<M: Threading> Drop for Handles<M> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.access().as_mut() {
+            state.no_handles = true;
+        }
+        self.progress.wake();
+    }
+}
+
+/// Cloneable direct submission handle. `AsyncEndpoint<Shared>` is `Send + Sync`.
 #[derive(Clone)]
-pub struct AsyncEndpoint(Rc<Shared>);
+pub struct AsyncEndpoint<M: Threading = Local>(M::Ptr<Handles<M>>);
 
 /// Drives a single endpoint's queues. Dropping it retires all outstanding work.
 #[must_use = "drive run() alongside submission and completion futures"]
-pub struct CompletionDriver(Rc<Shared>);
+pub struct CompletionDriver<M: Threading = Local>(M::Ptr<Core<M>>);
 
 impl Endpoint {
     /// Maximum per-direction depth supported by this endpoint and its shared CQ.
@@ -115,40 +145,63 @@ impl Endpoint {
     }
 
     /// Use independent transmit (SEND, READ, WRITE, atomics) and receive budgets.
-    pub fn into_async(mut self, depth: usize) -> Result<(AsyncEndpoint, CompletionDriver)> {
+    pub fn into_async(self, depth: usize) -> Result<(AsyncEndpoint, CompletionDriver)> {
+        self.into_local(depth)
+    }
+
+    /// Direct submission and progress on the current thread.
+    pub fn into_local(self, depth: usize) -> Result<(AsyncEndpoint, CompletionDriver)> {
+        self.into_mode(depth)
+    }
+
+    /// Share submissions across workers, with one movable completion driver.
+    pub fn into_shared(
+        self,
+        depth: usize,
+    ) -> Result<(AsyncEndpoint<Shared>, CompletionDriver<Shared>)> {
+        self.into_mode(depth)
+    }
+
+    pub(crate) fn into_mode<M: Threading>(
+        mut self,
+        depth: usize,
+    ) -> Result<(AsyncEndpoint<M>, CompletionDriver<M>)> {
         self.ep()?;
+        if M::SHARED && !self.domain().supports_shared() {
+            return Err(Error::Unsupported("shared mode requires FI_THREAD_SAFE"));
+        }
         if depth == 0 || depth > self.max_depth {
             return Err(Error::InvalidArgument(
                 "depth must be in 1..=max_async_depth",
             ));
         }
-        let shared = Rc::new(Shared {
-            writes: RefCell::new(std::mem::take(&mut self.writes)),
+        let shared = M::Ptr::from(Core::<M> {
+            writes: M::Lock::from(std::mem::take(&mut self.writes)),
             write_ready: Event::new(),
-            state: RefCell::new(Some(State {
+            state: M::Lock::from(Some(State {
                 pending: HashMap::with_capacity(2 * depth),
-                write_slots: Vec::new(),
-                head_slot: None,
                 endpoint: self,
                 next_id: 1,
                 transmits: 0,
                 depth,
+                retry: false,
+                watch_disconnect: false,
+                no_handles: false,
             })),
             progress: AtomicWaker::new(),
             capacity: Event::new(),
-            retry: Cell::new(false),
-            watch_disconnect: Cell::new(false),
         });
-        Ok((AsyncEndpoint(shared.clone()), CompletionDriver(shared)))
+        let handles = M::Ptr::from(Handles::<M>(shared.clone()));
+        Ok((AsyncEndpoint(handles), CompletionDriver(shared)))
     }
 }
 
-impl AsyncEndpoint {
+impl<M: Threading> AsyncEndpoint<M> {
     /// Insert a peer into the endpoint's address vector synchronously.
     pub fn add_peer(&self, peer: SocketAddr) -> Result<()> {
         self.0
             .state
-            .borrow_mut()
+            .access()
             .as_mut()
             .ok_or(Error::Closed)?
             .endpoint
@@ -159,7 +212,7 @@ impl AsyncEndpoint {
         &self,
         peer: SocketAddr,
         data: Vec<u8>,
-    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+    ) -> std::result::Result<Submitted<Vec<u8>, M>, TrySubmitError> {
         self.post(data, Operation::SendTo(peer), |done| done.buffer)
     }
 
@@ -172,7 +225,7 @@ impl AsyncEndpoint {
         &self,
         tag: u64,
         data: Vec<u8>,
-    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+    ) -> std::result::Result<Submitted<Vec<u8>, M>, TrySubmitError> {
         self.post(data, Operation::TaggedSend { peer: None, tag }, |done| {
             done.buffer
         })
@@ -190,7 +243,7 @@ impl AsyncEndpoint {
         peer: SocketAddr,
         tag: u64,
         data: Vec<u8>,
-    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+    ) -> std::result::Result<Submitted<Vec<u8>, M>, TrySubmitError> {
         self.post(
             data,
             Operation::TaggedSend {
@@ -223,7 +276,7 @@ impl AsyncEndpoint {
         tag: u64,
         ignore: u64,
         buffer: Vec<u8>,
-    ) -> std::result::Result<Submitted<Received>, TrySubmitError> {
+    ) -> std::result::Result<Submitted<Received, M>, TrySubmitError> {
         self.post(
             buffer,
             Operation::TaggedRecv { tag, ignore },
@@ -245,7 +298,7 @@ impl AsyncEndpoint {
     pub fn try_send(
         &self,
         data: Vec<u8>,
-    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+    ) -> std::result::Result<Submitted<Vec<u8>, M>, TrySubmitError> {
         self.post(data, Operation::Send(None), |done| done.buffer)
     }
 
@@ -253,7 +306,7 @@ impl AsyncEndpoint {
         &self,
         message: Vec<u8>,
         data: u64,
-    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+    ) -> std::result::Result<Submitted<Vec<u8>, M>, TrySubmitError> {
         self.post(message, Operation::Send(Some(data)), |done| done.buffer)
     }
 
@@ -261,7 +314,7 @@ impl AsyncEndpoint {
     pub fn try_recv(
         &self,
         buffer: Vec<u8>,
-    ) -> std::result::Result<Submitted<Received>, TrySubmitError> {
+    ) -> std::result::Result<Submitted<Received, M>, TrySubmitError> {
         self.post(buffer, Operation::Recv, std::convert::identity)
     }
 
@@ -285,32 +338,27 @@ impl AsyncEndpoint {
     /// On `FI_RX_CQ_DATA` this posts a zero-byte receive. Otherwise wait for
     /// an unsolicited notification, independent of posted message receives.
     pub async fn recv_write_data(&self) -> Result<u64> {
-        let consumes_recv = {
-            if let Some(value) = self.0.writes.borrow_mut().pop() {
-                return Ok(value);
-            }
-            let guard = self.0.state.borrow();
-            let domain = guard.as_ref().ok_or(Error::Closed)?.endpoint.domain();
-            if !domain.supports_rma() {
-                return Err(Error::Unsupported("RMA not negotiated"));
-            }
-            domain.check_data(0)?;
-            domain.write_data_requires_recv()
-        };
-        if consumes_recv {
-            return match self.recv(Vec::new()).await?.cq_data {
-                Some(CqData::Write(data)) => Ok(data),
-                _ => Err(Error::Unexpected("expected remote WRITE, got a message")),
-            };
-        }
         loop {
-            self.0.write_ready.listen().await;
-            if let Some(value) = self.0.writes.borrow_mut().pop() {
-                return Ok(value);
+            let ready = self.0.write_ready.listen();
+            let consumes_recv = {
+                let guard = self.0.state.access();
+                if let Some(value) = self.0.writes.access().pop() {
+                    return Ok(value);
+                }
+                let domain = guard.as_ref().ok_or(Error::Closed)?.endpoint.domain();
+                if !domain.supports_rma() {
+                    return Err(Error::Unsupported("RMA not negotiated"));
+                }
+                domain.check_data(0)?;
+                domain.write_data_requires_recv()
+            };
+            if consumes_recv {
+                return match self.recv(Vec::new()).await?.cq_data {
+                    Some(CqData::Write(data)) => Ok(data),
+                    _ => Err(Error::Unexpected("expected remote WRITE, got a message")),
+                };
             }
-            if self.0.state.borrow().is_none() {
-                return Err(Error::Closed);
-            }
+            ready.await;
         }
     }
 
@@ -319,7 +367,7 @@ impl AsyncEndpoint {
         let grant = self
             .0
             .state
-            .borrow_mut()
+            .access()
             .as_mut()
             .ok_or(Error::Closed)?
             .endpoint
@@ -333,7 +381,7 @@ impl AsyncEndpoint {
         remote: RemoteRegion,
         offset: usize,
         buffer: Vec<u8>,
-    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+    ) -> std::result::Result<Submitted<Vec<u8>, M>, TrySubmitError> {
         let op = Operation::read(remote, offset, buffer.len())?;
         self.post(buffer, op, |done| done.buffer)
     }
@@ -343,7 +391,7 @@ impl AsyncEndpoint {
         remote: RemoteRegion,
         offset: usize,
         data: Vec<u8>,
-    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+    ) -> std::result::Result<Submitted<Vec<u8>, M>, TrySubmitError> {
         let op = Operation::write(remote, offset, data.len(), None)?;
         self.post(data, op, |done| done.buffer)
     }
@@ -354,7 +402,7 @@ impl AsyncEndpoint {
         offset: usize,
         src: Vec<u8>,
         data: u64,
-    ) -> std::result::Result<Submitted<Vec<u8>>, TrySubmitError> {
+    ) -> std::result::Result<Submitted<Vec<u8>, M>, TrySubmitError> {
         let op = Operation::write(remote, offset, src.len(), Some(data))?;
         self.post(src, op, |done| done.buffer)
     }
@@ -406,14 +454,21 @@ impl AsyncEndpoint {
         mut data: Vec<u8>,
         op: Operation,
         output: fn(Received) -> T,
-    ) -> Result<Submitted<T>> {
+    ) -> Result<Submitted<T, M>> {
+        let mut blocked = false;
         loop {
+            // Recheck after subscribing: another worker may have completed
+            // or retired the endpoint since the previous admission attempt.
+            let ready = blocked.then(|| self.0.capacity.listen());
             match self.post(data, op, output) {
                 Ok(ticket) => return Ok(ticket),
                 Err(TrySubmitError::Failed(error)) => return Err(error),
                 Err(TrySubmitError::WouldBlock(buffer)) => {
                     data = buffer;
-                    self.0.capacity.listen().await;
+                    if let Some(ready) = ready {
+                        ready.await;
+                    }
+                    blocked = true;
                 }
             }
         }
@@ -424,46 +479,23 @@ impl AsyncEndpoint {
         data: Vec<u8>,
         op: Operation,
         output: fn(Received) -> T,
-    ) -> std::result::Result<Submitted<T>, TrySubmitError> {
-        self.post_payload(Payload::Owned(data), op, output)
-    }
-
-    pub(crate) fn ring_write(
-        &self,
-        remote: RemoteRegion,
-        offset: usize,
-        slices: &[IoSlice<'_>],
-        len: usize,
-    ) -> std::result::Result<Submitted<()>, TrySubmitError> {
-        let op = if len == 0 {
-            Operation::padding(remote, offset)?
-        } else {
-            Operation::write(
-                remote,
-                offset,
-                len,
-                Some(((offset as u64) << 16) | len as u64),
-            )?
-        };
-        self.post_payload(Payload::Gather(slices, len), op, |_| ())
-    }
-
-    pub(crate) fn ring_head(
-        &self,
-        remote: RemoteRegion,
-    ) -> std::result::Result<Submitted<u32>, TrySubmitError> {
-        self.post_payload(Payload::Head, Operation::read(remote, 0, 4)?, |done| {
-            u32::from_ne_bytes(done.buffer.try_into().unwrap())
+    ) -> std::result::Result<Submitted<T, M>, TrySubmitError> {
+        let result = self
+            .post_payload(Payload::Owned(data), op)?
+            .expect("owned ticket");
+        Ok(Submitted {
+            result,
+            output,
+            _endpoint: self.clone(),
         })
     }
 
-    fn post_payload<T>(
+    fn post_payload(
         &self,
-        payload: Payload<'_>,
+        payload: Payload<'_, M>,
         op: Operation,
-        output: fn(Received) -> T,
-    ) -> std::result::Result<Submitted<T>, TrySubmitError> {
-        let mut guard = self.0.state.borrow_mut();
+    ) -> std::result::Result<Option<oneshot::Receiver<Result<Received>>>, TrySubmitError> {
+        let mut guard = self.0.state.access();
         let state = guard.as_mut().ok_or(Error::Closed)?;
         let dest = op.validate(&state.endpoint)?;
         let direction = op.flag();
@@ -481,43 +513,23 @@ impl AsyncEndpoint {
             .ok_or(Error::Unexpected("operation ID exhausted"))?;
         let ep = state.endpoint.ep()?.ptr();
         let domain = state.endpoint.domain();
-        let pooled = !matches!(payload, Payload::Owned(_));
-        let (buffer, write_len) = match payload {
-            Payload::Owned(data) => (Buffer::new(domain, data, direction)?, None),
-            Payload::Gather(slices, len) => {
-                let mut slot = match state.write_slots.pop() {
-                    Some(slot) => slot,
-                    None => Buffer::new(domain, vec![0; crate::stream::READ_WRITE_SIZE], FI_WRITE)?,
-                };
-                slot.gather(slices, len);
-                (slot, Some(len))
+        let (work, result) = match payload {
+            Payload::Owned(data) => {
+                let buffer = Buffer::new(domain, data, direction)?;
+                let (done, result) = oneshot::channel();
+                (Work::Owned(buffer, done), Some(result))
             }
-            Payload::Head => {
-                let slot = match state.head_slot.take() {
-                    Some(slot) => slot,
-                    None => Buffer::new(domain, vec![0; 4], FI_READ)?,
-                };
-                (slot, None)
-            }
+            Payload::Slot(slot) => (Work::Slot(slot.pending(domain, direction)?), None),
         };
-        let (done, result) = oneshot::channel();
-        state.pending.insert(
-            id,
-            Pending {
-                buffer,
-                direction,
-                pooled,
-                done,
-            },
-        );
+        state.pending.insert(id, Pending { work, direction });
         // FI_CONTEXT and FI_CONTEXT2 are excluded at domain creation. The provider
         // only echoes this opaque ID; the registry owns the allocation before post.
         let pending = state
             .pending
             .get_mut(&id)
             .expect("operation just registered");
-        let posted = unsafe {
-            pending.buffer.post(
+        let post = |buffer: &mut Buffer, write_len| unsafe {
+            buffer.post(
                 ep,
                 op,
                 dest,
@@ -525,15 +537,22 @@ impl AsyncEndpoint {
                 write_len,
             )
         };
+        let posted = match &mut pending.work {
+            Work::Owned(buffer, _) => post(buffer, None),
+            Work::Slot(slot) => slot.submit(post),
+        };
         if let Err(error) = posted {
             let pending = state
                 .pending
                 .remove(&id)
                 .expect("failed post still registered");
             if matches!(error, Error::Fabric { code, .. } if code == FI_EAGAIN as i32) {
-                let data = state.release(pending.buffer, pending.direction, pending.pooled)?;
+                let data = match pending.work {
+                    Work::Owned(buffer, _) => buffer.into_vec()?,
+                    Work::Slot(_) => Vec::new(),
+                };
+                state.retry = true;
                 drop(guard);
-                self.0.retry.set(true);
                 self.0.progress.wake();
                 return Err(TrySubmitError::WouldBlock(data));
             }
@@ -542,11 +561,7 @@ impl AsyncEndpoint {
         state.transmits += usize::from(direction != FI_RECV);
         drop(guard);
         self.0.progress.wake();
-        Ok(Submitted {
-            result,
-            output,
-            _endpoint: self.clone(),
-        })
+        Ok(result)
     }
 
     /// Abort outstanding work and stop the driver. All clones become closed.
@@ -555,13 +570,15 @@ impl AsyncEndpoint {
     }
 
     pub(crate) fn watch_disconnect(&self) {
-        self.0.watch_disconnect.set(true);
+        if let Some(state) = self.0.state.access().as_mut() {
+            state.watch_disconnect = true;
+        }
         self.0.progress.wake();
     }
 
     pub(crate) fn disconnect(&self) -> Result<()> {
         {
-            let guard = self.0.state.borrow();
+            let guard = self.0.state.access();
             let state = guard.as_ref().ok_or(Error::Closed)?;
             let ep = state.endpoint.ep()?.ptr();
             crate::error::check("fi_shutdown", unsafe { fi_shutdown(ep, 0) })?;
@@ -570,41 +587,41 @@ impl AsyncEndpoint {
     }
 }
 
-impl Drop for AsyncEndpoint {
-    fn drop(&mut self) {
-        if Rc::strong_count(&self.0) == 2 {
-            self.0.progress.wake();
-        }
-    }
-}
-
-impl State {
-    fn release(&mut self, buffer: Buffer, direction: u32, pooled: bool) -> Result<Vec<u8>> {
-        if !pooled {
-            return buffer.into_vec();
-        }
-        if direction == FI_WRITE {
-            self.write_slots.push(buffer);
-            Ok(Vec::new())
-        } else {
-            let sample = buffer.sample();
-            self.head_slot = Some(buffer);
-            Ok(sample)
-        }
-    }
-}
-
-impl Shared {
-    fn close(&self) -> Result<()> {
-        let Some(mut state) = self.state.borrow_mut().take() else {
+impl<M: Threading> State<M> {
+    fn retire(&mut self) -> Result<()> {
+        if self.endpoint.ep().is_err() {
             return Ok(());
-        };
-        let result = state.endpoint.retire();
-        if result.is_err() {
-            for (_, pending) in state.pending.drain() {
-                std::mem::forget(pending.buffer);
+        }
+        let result = self.endpoint.retire();
+        for pending in self.pending.values_mut() {
+            match &mut pending.work {
+                Work::Owned(buffer, _) if result.is_err() => buffer.retain_storage(),
+                Work::Owned(..) => {}
+                Work::Slot(slot) => slot.retire(result.is_ok()),
             }
         }
+        result
+    }
+}
+
+impl<M: Threading> Drop for State<M> {
+    fn drop(&mut self) {
+        // Also guard unwinding before Core::close: the registry must never
+        // drop an in-flight buffer before the native endpoint is retired.
+        if let Err(error) = self.retire() {
+            tracing::error!(%error, "async endpoint close failed; retaining pending storage");
+        }
+    }
+}
+
+impl<M: Threading> Core<M> {
+    fn close(&self) -> Result<()> {
+        let mut guard = self.state.access();
+        let Some(mut state) = guard.take() else {
+            return Ok(());
+        };
+        let result = state.retire();
+        drop(guard);
         drop(state);
         self.write_ready.notify(usize::MAX);
         self.capacity.notify(usize::MAX);
@@ -613,66 +630,79 @@ impl Shared {
     }
 }
 
-impl CompletionDriver {
+impl<M: Threading> CompletionDriver<M> {
     /// Runtime-independent busy polling. Each poll handles at most 32 completions.
     pub async fn run(self) -> Result<()> {
-        self.drive(|_, _| Ok(true)).await
+        self.drive(|_| Ok(false), |_| unreachable!("busy polling never parks"))
+            .await
     }
 
     async fn drive(
         &self,
-        mut park: impl FnMut(&Endpoint, &mut Context<'_>) -> Result<bool>,
+        can_park: impl Fn(&Endpoint) -> Result<bool>,
+        ready: impl Fn(&mut Context<'_>) -> Result<(bool, bool)>,
     ) -> Result<()> {
+        let mut check_events = true;
         poll_fn(|cx| {
             self.0.progress.register(cx.waker());
-            if Rc::strong_count(&self.0) == 1 {
-                return Poll::Ready(self.0.close());
-            }
-            for _ in 0..32 {
-                let mut guard = self.0.state.borrow_mut();
+            let mut batch = Batch::default();
+            for remaining in (1..=32).rev() {
+                let mut guard = self.0.state.access();
                 let Some(state) = guard.as_mut() else {
                     return Poll::Ready(Ok(()));
                 };
-                let Some(entry) = state
-                    .endpoint
-                    .completions
-                    .read(state.endpoint.addresses())?
-                else {
-                    match state
-                        .endpoint
-                        .events()
-                        .map_or(Ok(()), |eq| eq.check_connection())
+                if state.no_handles {
+                    drop(guard);
+                    return Poll::Ready(self.0.close());
+                }
+                let Some(entry) = batch.read(&state.endpoint, remaining)? else {
+                    // On verbs, even an empty EQ read enters the kernel. After
+                    // a successful trywait, let EQ readiness request the next
+                    // probe. A provider refusing to park still needs progress.
+                    if (check_events || state.watch_disconnect || state.pending.is_empty())
+                        && let Some(eq) = state.endpoint.events()
                     {
-                        // A peer can close immediately after the final transfer. Do not
-                        // turn tickets already completed in this sweep into a driver error.
-                        Err(Error::Closed)
-                            if state.pending.is_empty()
-                                || (self.0.watch_disconnect.get() && state.transmits == 0) =>
-                        {
-                            drop(guard);
-                            return Poll::Ready(self.0.close());
+                        match eq.check_connection() {
+                            // A peer can close immediately after the final transfer. Do not
+                            // turn tickets already completed in this sweep into a driver error.
+                            Err(Error::Closed)
+                                if state.pending.is_empty()
+                                    || (state.watch_disconnect && state.transmits == 0) =>
+                            {
+                                drop(guard);
+                                return Poll::Ready(self.0.close());
+                            }
+                            result => result?,
                         }
-                        result => result?,
                     }
-                    let retry = self.0.retry.replace(false);
+                    let retry = std::mem::take(&mut state.retry);
                     // Manual progress also drives incoming RMA and lazy RDM connections.
                     let active = !state.pending.is_empty()
                         || !state.endpoint.exports.is_empty()
                         || state.endpoint.addresses().is_some()
-                        || self.0.watch_disconnect.get();
-                    let again = active && park(&state.endpoint, cx)?;
+                        || state.watch_disconnect;
+                    let park = active && can_park(&state.endpoint)?;
                     drop(guard);
                     if retry {
                         self.0.capacity.notify(usize::MAX);
                     }
-                    if again {
+                    // FD readiness may register or drop an application waker.
+                    check_events = true;
+                    if park {
+                        let (cq, eq) = ready(cx)?;
+                        check_events = eq;
+                        if !cq && !eq {
+                            return Poll::Pending;
+                        }
+                    }
+                    if active {
                         cx.waker().wake_by_ref();
                     }
                     return Poll::Pending;
                 };
                 if let Some(data) = entry.unsolicited_write(state.endpoint.domain())? {
+                    self.0.writes.access().push(data)?;
                     drop(guard);
-                    self.0.writes.borrow_mut().push(data)?;
                     self.0.write_ready.notify(usize::MAX);
                     continue;
                 }
@@ -686,9 +716,19 @@ impl CompletionDriver {
                     .remove(&entry.id)
                     .expect("validated operation ID");
                 state.transmits -= usize::from(pending.direction != FI_RECV);
+                let (buffer, done) = match pending.work {
+                    Work::Slot(slot) => {
+                        slot.complete(
+                            entry
+                                .result
+                                .map(|msg| (receive_info(&msg, entry.source), msg.len)),
+                        );
+                        continue;
+                    }
+                    Work::Owned(buffer, done) => (buffer, done),
+                };
                 let result = entry.result.and_then(|msg| {
-                    let buffer =
-                        state.release(pending.buffer, pending.direction, pending.pooled)?;
+                    let buffer = buffer.into_vec()?;
                     let info = receive_info(&msg, entry.source);
                     let len = if pending.direction == FI_RECV {
                         info.len
@@ -709,7 +749,7 @@ impl CompletionDriver {
                     })
                 });
                 drop(guard);
-                let _ = pending.done.send(result);
+                let _ = done.send(result);
                 self.0.capacity.notify(usize::MAX);
             }
             cx.waker().wake_by_ref();
@@ -719,7 +759,7 @@ impl CompletionDriver {
     }
 }
 
-impl Drop for CompletionDriver {
+impl<M: Threading> Drop for CompletionDriver<M> {
     fn drop(&mut self) {
         if let Err(error) = self.0.close() {
             tracing::error!(%error, "async endpoint close failed; retaining pending storage");

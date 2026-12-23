@@ -1,6 +1,6 @@
 use crate::fabric::Fid;
 use crate::rdm::AddressVector;
-use crate::{Domain, Error, Fabric, Result};
+use crate::{Domain, Endpoint, Error, Fabric, Result};
 use libfabric_io_sys::*;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -141,7 +141,7 @@ impl Fid<fid_cq> {
         };
         unsafe {
             Self::open("fi_cq_open", |out| {
-                fi_cq_open(domain.raw.ptr(), &mut attr, out, null_mut())
+                fi_cq_open(domain.resources.raw.ptr(), &mut attr, out, null_mut())
             })
         }
     }
@@ -191,37 +191,79 @@ impl Fid<fid_cq> {
         }
         Ok(err)
     }
+}
 
-    pub(crate) fn read(&self, av: Option<&AddressVector>) -> Result<Option<Completion>> {
-        let mut entry = fi_cq_tagged_entry::default();
-        let mut source = FI_ADDR_NOTAVAIL;
-        let operation = if av.is_some() {
-            "fi_cq_readfrom"
-        } else {
-            "fi_cq_read"
-        };
-        let n = unsafe {
-            if av.is_some() {
-                fi_cq_readfrom(self.ptr(), (&raw mut entry).cast(), 1, &mut source)
+const BATCH: usize = 16;
+
+// Unlike single-entry reads, batches need the exact stride negotiated at CQ
+// creation. Keep the provider's native arrays on the polling thread's stack.
+#[derive(Default)]
+pub(crate) struct Batch {
+    data: [fi_cq_data_entry; BATCH],
+    tagged: [fi_cq_tagged_entry; BATCH],
+    sources: [fi_addr_t; BATCH],
+    next: usize,
+    count: usize,
+}
+
+impl Batch {
+    pub(crate) fn read(&mut self, ep: &Endpoint, remaining: usize) -> Result<Option<Completion>> {
+        let av = ep.addresses();
+        let tagged = ep.domain().supports_tagged();
+        if self.next == self.count {
+            let count = BATCH.min(remaining);
+            let entries = if tagged {
+                self.tagged.as_mut_ptr().cast()
             } else {
-                fi_cq_read(self.ptr(), (&raw mut entry).cast(), 1)
+                self.data.as_mut_ptr().cast()
+            };
+            let cq = &ep.completions;
+            let n = unsafe {
+                if av.is_some() {
+                    self.sources[..count].fill(FI_ADDR_NOTAVAIL);
+                    fi_cq_readfrom(cq.ptr(), entries, count, self.sources.as_mut_ptr())
+                } else {
+                    fi_cq_read(cq.ptr(), entries, count)
+                }
+            };
+            if n == -(FI_EAGAIN as isize) {
+                return Ok(None);
+            }
+            if n == -(FI_EAVAIL as isize) {
+                let err = cq.read_error()?;
+                let operation = if av.is_some() {
+                    "fi_cq_readfrom"
+                } else {
+                    "fi_cq_read"
+                };
+                return Ok(Some(Completion {
+                    id: err.op_context.addr(),
+                    source: None,
+                    result: Err(Error::fabric(operation, err.err, err.prov_errno)),
+                }));
+            }
+            if n <= 0 || n as usize > count {
+                return Err(wait_error("fi_cq_read", n));
+            }
+            self.next = 0;
+            self.count = n as usize;
+        }
+        let i = self.next;
+        self.next += 1;
+        let entry = if tagged {
+            self.tagged[i]
+        } else {
+            let data = self.data[i];
+            fi_cq_tagged_entry {
+                op_context: data.op_context,
+                flags: data.flags,
+                len: data.len,
+                buf: data.buf,
+                data: data.data,
+                tag: 0,
             }
         };
-        if n == -(FI_EAGAIN as isize) {
-            return Ok(None);
-        }
-        if n == -(FI_EAVAIL as isize) {
-            let err = self.read_error()?;
-            return Ok(Some(Completion {
-                id: err.op_context.addr(),
-                source: None,
-                result: Err(Error::fabric(operation, err.err, err.prov_errno)),
-            }));
-        }
-        if n != 1 {
-            return Err(wait_error(operation, n));
-        }
-        Ok(Some(Completion::new(entry, av, source)))
+        Ok(Some(Completion::new(entry, av, self.sources[i])))
     }
 }
 

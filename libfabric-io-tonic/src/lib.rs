@@ -1,6 +1,7 @@
-//! Tonic over libfabric. Only [`FabricStream`] crosses threads. Drive each
-//! [`FabricDriver`] on the thread that established its endpoint, independently
-//! of the server or channel, until it finishes. No tasks are spawned here.
+//! Tonic over libfabric. Use [`FabricStream::new`] with a thread-local
+//! [`FabricDriver`] or [`FabricStream::new_shared`] with a movable driver.
+//! Drive it independently of the server or channel until it finishes.
+//! No tasks are spawned here.
 
 #![forbid(unsafe_code)]
 

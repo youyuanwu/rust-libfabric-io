@@ -7,7 +7,7 @@ use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::net::SocketAddr;
 use std::ptr::{NonNull, null, null_mut};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const RMA_CAPS: u64 = (FI_RMA | FI_READ | FI_WRITE | FI_REMOTE_READ | FI_REMOTE_WRITE) as u64;
 const ATOMIC_CAPS: u64 = RMA_CAPS | FI_ATOMIC as u64;
@@ -139,6 +139,9 @@ impl FabricInfo {
             ..Default::default()
         };
         let mut domain_attr = fi_domain_attr {
+            // Request maximum parallelism; check the actual result again on
+            // FI_CONNREQ, which supplies its own domain attributes.
+            threading: FI_THREAD_UNSPEC,
             mr_mode: MR_MODES as i32,
             av_type: if rdm { FI_AV_TABLE } else { FI_AV_UNSPEC },
             ..Default::default()
@@ -262,16 +265,17 @@ impl FabricInfo {
                 fi_fabric((*self.raw.0.as_ptr()).fabric_attr, out, null_mut())
             })?
         };
-        Ok(Fabric {
-            raw: Rc::new(raw),
-            info: self,
-        })
+        // Endpoints may outlive their listener on other threads. The descriptor
+        // itself stays private; only checked async state can cross threads.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let raw = Arc::new(raw);
+        Ok(Fabric { raw, info: self })
     }
 }
 
 /// A fabric with its selected address and provider.
 pub struct Fabric {
-    pub(crate) raw: Rc<Fid<fid_fabric>>,
+    pub(crate) raw: Arc<Fid<fid_fabric>>,
     pub(crate) info: FabricInfo,
 }
 
@@ -292,6 +296,7 @@ impl Fabric {
                 .as_ref()
                 .ok_or(Error::Unexpected("missing domain attributes"))?;
             let mr_mode = attr.mr_mode as u32;
+            let thread_safe = attr.threading == FI_THREAD_SAFE;
             let mode = (*ptr).mode
                 | (*ptr).rx_attr.as_ref().map_or(0, |rx| rx.mode)
                 | (*ptr).tx_attr.as_ref().map_or(0, |tx| tx.mode);
@@ -318,36 +323,52 @@ impl Fabric {
             let raw = Fid::open("fi_domain", |out| {
                 fi_domain(self.raw.ptr(), ptr, out, null_mut())
             })?;
-            Ok(Domain {
+            // Completed stream slots can outlive the endpoint (unread data).
+            #[allow(clippy::arc_with_non_send_sync)]
+            let resources = Arc::new(DomainResources {
                 raw,
+                _fabric: Arc::clone(&self.raw),
+            });
+            Ok(Domain {
+                resources,
+                thread_safe,
                 local_mr: mr_mode & FI_MR_LOCAL != 0 || mode & FI_LOCAL_MR != 0,
                 cq_data_size,
                 rx_cq_data: mode & FI_RX_CQ_DATA != 0,
                 extra_caps: requested,
                 mr_mode,
                 next_key: Cell::new(1),
-                _fabric: Rc::clone(&self.raw),
             })
         }
     }
 }
 
+pub(crate) struct DomainResources {
+    pub(crate) raw: Fid<fid_domain>,
+    _fabric: Arc<Fid<fid_fabric>>,
+}
+
 /// A resource domain that retains its fabric until closed.
 pub struct Domain {
-    pub(crate) raw: Fid<fid_domain>,
+    pub(crate) resources: Arc<DomainResources>,
+    thread_safe: bool,
     local_mr: bool,
     cq_data_size: usize,
     rx_cq_data: bool,
     extra_caps: u64,
     mr_mode: u32,
     next_key: Cell<u64>,
-    _fabric: Rc<Fid<fid_fabric>>,
 }
 
 impl Domain {
+    /// Whether this domain allows shared async endpoints and streams.
+    pub fn supports_shared(&self) -> bool {
+        self.thread_safe
+    }
+
     #[cfg(feature = "tokio")]
     pub(crate) fn fabric(&self) -> &Fid<fid_fabric> {
-        &self._fabric
+        &self.resources._fabric
     }
 
     pub fn requires_local_registration(&self) -> bool {

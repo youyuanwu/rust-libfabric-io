@@ -23,7 +23,7 @@ impl AddressVector {
         };
         let raw = unsafe {
             Fid::open("fi_av_open", |out| {
-                fi_av_open(domain.raw.ptr(), &mut attr, out, null_mut())
+                fi_av_open(domain.resources.raw.ptr(), &mut attr, out, null_mut())
             })?
         };
         Ok(Self {

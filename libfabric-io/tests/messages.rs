@@ -1,3 +1,4 @@
+use futures_util::FutureExt;
 use libfabric_io::{
     CompletionDriver, Error, FabricInfo, Listener, RemoteAccess, Result, TrySubmitError,
 };
@@ -294,4 +295,77 @@ async fn dropping_driver_closes_pending_and_waiting_operations() -> Result<()> {
     assert!(matches!(ep.send(vec![1]).await, Err(Error::Closed)));
     done.send(()).unwrap();
     client.join().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_concurrent_submissions_and_last_handle_shutdown() -> Result<()> {
+    let mut listener = listen()?;
+    let addr = listener.local_addr()?;
+    let (done, wait) = std::sync::mpsc::channel();
+    let client = std::thread::spawn(move || -> Result<()> {
+        let mut peer = tcp(FabricInfo::for_connect(addr)?).open()?.connect(WAIT)?;
+        let mut messages = Vec::new();
+        for _ in 0..64 {
+            let mut msg = [0];
+            assert_eq!(peer.recv(&mut msg, WAIT)?, 1);
+            messages.push(msg[0]);
+        }
+        messages.sort_unstable();
+        assert_eq!(messages, (0..64).collect::<Vec<_>>());
+        peer.send(b"ok", WAIT)?;
+        wait.recv_timeout(WAIT)
+            .expect("driver stopped without peer disconnect");
+        Ok(())
+    });
+    let (ep, driver) = listener.accept(WAIT)?.into_shared(1)?;
+    let progress = tokio::spawn(driver.run());
+    let reply = ep.try_recv(vec![0; 2]).unwrap();
+    let mut sends = tokio::task::JoinSet::new();
+    for i in 0..64 {
+        let ep = ep.clone();
+        sends.spawn(async move {
+            assert_eq!(ep.send(vec![i]).await?, [i]);
+            Result::Ok(())
+        });
+    }
+    drop(ep);
+    tokio::time::timeout(WAIT, async {
+        while let Some(sent) = sends.join_next().await {
+            sent.unwrap()?;
+        }
+        assert_eq!(reply.await?.buffer, b"ok");
+        progress.await.unwrap()
+    })
+    .await
+    .expect("shared admission or driver stalled")?;
+    done.send(()).unwrap();
+    client.join().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_abort_with_detached_and_blocked_receivers() -> Result<()> {
+    let mut listener = listen()?;
+    let addr = listener.local_addr()?;
+    let client = std::thread::spawn(move || {
+        tcp(FabricInfo::for_connect(addr)?)
+            .open()?
+            .connect(WAIT)?
+            .into_shared(1)
+    });
+    let (ep, driver) = listener.accept(WAIT)?.into_shared(2)?;
+    let _peer = client.join().unwrap()?;
+    drop(ep.try_recv(vec![0; 8]).unwrap());
+    let ticket = ep.try_recv(vec![0; 8]).unwrap();
+    let mut blocked = Box::pin(ep.recv(vec![0; 8]));
+    assert!((&mut blocked).now_or_never().is_none());
+    let other = ep.clone();
+    let abort = tokio::spawn(async move { other.abort() });
+    drop(driver);
+    abort.await.unwrap()?;
+    assert!(matches!(ticket.await, Err(Error::Closed)));
+    assert!(matches!(
+        tokio::time::timeout(WAIT, blocked).await.unwrap(),
+        Err(Error::Closed)
+    ));
+    Ok(())
 }

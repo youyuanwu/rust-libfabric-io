@@ -27,7 +27,7 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n")
 
 
-def environment(device):
+def environment(device, workers):
     links = [link for link in query("rdma", "-j", "link", "show")
              if link["ifname"].startswith("rxe") and link["state"] == "ACTIVE"
              and (not device or link["ifname"] == device)]
@@ -42,11 +42,11 @@ def environment(device):
     for cpu in sorted(os.sched_getaffinity(0)):
         siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
         cores.setdefault(siblings.read_text().strip(), cpu)
-    if len(cores) < 2:
-        raise ValueError("need two physical cores in the allowed CPU set")
-    server, client = list(cores.values())[-2:]
+    if len(cores) < 2 * workers:
+        raise ValueError(f"need {2 * workers} physical cores in the allowed CPU set")
+    cpus = list(cores.values())[-2 * workers:]
     return dict(device=link["ifname"], link=f"{link['ifname']}/{link['port']}",
-                ip=ips[0], server_cpu=server, client_cpu=client)
+                ip=ips[0], server_cpus=cpus[::2], client_cpus=cpus[1::2])
 
 
 def counters(link):
@@ -77,6 +77,14 @@ def plan(arguments):
     transports = axis("transport", "read-ring", ("send-recv", "credit-ring", "read-ring"))
     modes = axis("completion_mode", "fd", ("fd", "busy-poll"))
     backends = axis("backend", "libfabric", ("native", "libfabric"))
+    if "threading" in options and "libfabric" not in backends:
+        raise ValueError("threading requires the libfabric backend")
+    threading = axis("threading", "local", ("local", "shared"))
+    workers = axis("threads", "1")
+    if "libfabric" in backends and "local" in threading and workers != [1]:
+        raise ValueError("local mode requires threads=1; use threading=shared for multiple workers")
+    executions = [(backend, model) for backend in backends
+                  for model in (threading if backend == "libfabric" else ["native"])]
     payloads = axis("payload", "64")
     depths = axis("in_flight", "4")
     connections = axis("connections", "1")
@@ -87,10 +95,10 @@ def plan(arguments):
     if options or duration < 1 or warmup < 0 or repeats < 1:
         raise ValueError(f"invalid duration, warmup, repeats or unknown options: {list(options)}")
     points = []
-    for payload, transport, depth, count, mode, backend in itertools.product(
-            payloads, transports, depths, connections, modes, backends):
+    for payload, transport, depth, count, mode, threads, (backend, model) in itertools.product(
+            payloads, transports, depths, connections, modes, workers, executions):
         point = dict(backend=backend, mode="stream-echo", transport=transport, completion_mode=mode,
-                     threads=1, payload=payload, in_flight=depth, connections=count,
+                     threads=threads, threading=model, payload=payload, in_flight=depth, connections=count,
                      warmup=warmup, duration=duration)
         if transport == "read-ring":
             point.update(ring_max_msg=4096, ring_queue_depth=43)
@@ -121,7 +129,7 @@ def validate(data, point):
                                      "connections", "in_flight")}
     expected.update(payload_bytes=point["payload"], duration_secs=point["duration"], errors=0)
     if point["backend"] == "libfabric":
-        expected.update(backend="libfabric")
+        expected.update(backend="libfabric", threading=point["threading"])
     else:
         expected.update(api_version="v3")
     for key, value in expected.items():
@@ -139,7 +147,7 @@ def attempt(binaries, env, point, directory, name):
     common = []
     child_env = os.environ.copy()
     if fabric:
-        common.extend(["--device", env["device"]])
+        common.extend(["--device", env["device"], "--threading", point["threading"]])
         child_env.setdefault("FI_MR_CACHE_MONITOR", "disabled")
     for key in ("mode", "transport", "completion_mode", "threads", "connections", "in_flight",
                 "payload", "ring_max_msg", "ring_queue_depth"):
@@ -147,15 +155,17 @@ def attempt(binaries, env, point, directory, name):
             common.extend(["--" + key.replace("_", "-"), str(point[key])])
     log = directory / "logs" / f"{name}-server.log"
     raw = log.with_name(f"{name}-client.json")
+    server_cpus = ",".join(map(str, env["server_cpus"][-point["threads"]:]))
+    client_cpus = ",".join(map(str, env["client_cpus"][-point["threads"]:]))
     before = counters(env["link"])
     with log.open("w") as stderr:
-        server = subprocess.Popen(["taskset", "-c", str(env["server_cpu"]),
+        server = subprocess.Popen(["taskset", "-c", server_cpus,
                                    binaries / f"{prefix}-server", "--bind", env["ip"] + ":0",
                                    *common], stdout=stderr, stderr=stderr, env=child_env)
         try:
             addr = listening(server, log, env["ip"])
             with raw.open("w") as output, log.with_name(f"{name}-client.log").open("w") as errors:
-                subprocess.run(["taskset", "-c", str(env["client_cpu"]),
+                subprocess.run(["taskset", "-c", client_cpus,
                                 binaries / f"{prefix}-client", "--connect", addr, *common,
                                 "--report", "json", "--warmup", str(point["warmup"]),
                                 "--duration", str(point["duration"])],
@@ -197,19 +207,19 @@ def report(directory, rows):
         writer.writerows(rows)
     lines = ["# RXE stream echo", "", "Medians of completed runs. CPU is client-side; "
              "RXE counters are link-wide totals including setup and warmup.", "",
-             "| bytes | conns | depth | transport | completion | backend | runs | req/s | vs native | "
+             "| bytes | conns | depth | transport | completion | workers | backend | threading | runs | req/s | vs native | "
              "CPU/op us | p50 us | p99 us | worst us | RNR | retries | out of seq |",
-             "|---:|---:|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+             "|---:|---:|---:|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     groups = {}
     for row in rows:
-        key = tuple(row[k] for k in ("payload", "connections", "in_flight", "transport", "completion_mode"))
-        groups.setdefault(key, {}).setdefault(row["backend"], []).append(row)
+        key = tuple(row[k] for k in ("payload", "connections", "in_flight", "transport", "completion_mode", "threads"))
+        groups.setdefault(key, {}).setdefault((row["backend"], row["threading"]), []).append(row)
     for key, versions in groups.items():
         baseline = None
-        for backend in ("native", "libfabric"):
-            if backend not in versions:
+        for backend, model in (("native", "native"), ("libfabric", "local"), ("libfabric", "shared")):
+            if (backend, model) not in versions:
                 continue
-            samples = versions[backend]
+            samples = versions[backend, model]
             rate, cpu, p50, p99 = (statistics.median(s[k] for s in samples)
                                    for k in ("throughput_rps", "cpu_us_per_op", "p50_us", "p99_us"))
             change = f"{rate / baseline - 1:+.1%}" if baseline else "-"
@@ -217,7 +227,7 @@ def report(directory, rows):
                 baseline = rate
             worst = max(s["max_us"] for s in samples)
             totals = " | ".join(str(sum(s[k] for s in samples)) for k in COUNTERS)
-            lines.append(f"| {' | '.join(map(str, key))} | {backend} | {len(samples)} | {rate:,.1f} | "
+            lines.append(f"| {' | '.join(map(str, key))} | {backend} | {model} | {len(samples)} | {rate:,.1f} | "
                          f"{change} | {cpu:.3f} | {p50:.1f} | {p99:.1f} | {worst} | {totals} |")
     text = "\n".join(lines) + "\n"
     (directory / "report.md").write_text(text)
@@ -226,7 +236,7 @@ def report(directory, rows):
 
 def run(args):
     device, repeats, points = plan(args.options)
-    env = environment(device)
+    env = environment(device, max(p["threads"] for p in points))
     binaries = {}
     if any(p["backend"] == "native" for p in points):
         if not args.native_bin:

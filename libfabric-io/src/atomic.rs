@@ -178,7 +178,7 @@ impl Endpoint {
     }
 }
 
-impl AsyncEndpoint {
+impl<M: crate::Threading> AsyncEndpoint<M> {
     /// Wait for admission and return the value before the conditional swap.
     pub async fn compare_and_swap(
         &self,
@@ -214,7 +214,7 @@ impl AsyncEndpoint {
         offset: usize,
         compare: u64,
         swap: u64,
-    ) -> std::result::Result<Submitted<u64>, TrySubmitError<()>> {
+    ) -> std::result::Result<Submitted<u64, M>, TrySubmitError<()>> {
         self.try_atomic(Atomic::new(remote, offset, swap, Some(compare))?)
     }
 
@@ -223,11 +223,11 @@ impl AsyncEndpoint {
         remote: RemoteRegion,
         offset: usize,
         add: u64,
-    ) -> std::result::Result<Submitted<u64>, TrySubmitError<()>> {
+    ) -> std::result::Result<Submitted<u64, M>, TrySubmitError<()>> {
         self.try_atomic(Atomic::new(remote, offset, add, None)?)
     }
 
-    fn try_atomic(&self, op: Atomic) -> std::result::Result<Submitted<u64>, TrySubmitError<()>> {
+    fn try_atomic(&self, op: Atomic) -> std::result::Result<Submitted<u64, M>, TrySubmitError<()>> {
         self.post(op.scratch(), Operation::Atomic(op), |done| {
             Atomic::previous(&done.buffer)
         })

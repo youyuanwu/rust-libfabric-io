@@ -1,10 +1,9 @@
 use crate::endpoint::Buffer;
 use crate::{Endpoint, Error, Result};
 use libfabric_io_sys::*;
-use std::cell::Cell;
 use std::io;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Permissions granted to the other endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +132,7 @@ enum Reclaim {
 /// Dropping this receipt does not revoke the grant. The endpoint owns the MR.
 pub struct ExportedRegion {
     descriptor: RemoteRegion,
-    state: Rc<Cell<Reclaim>>,
+    state: Arc<Mutex<Reclaim>>,
 }
 
 impl ExportedRegion {
@@ -143,12 +142,14 @@ impl ExportedRegion {
 
     /// Recover the allocation once, only after local endpoint close and MR deregistration.
     pub fn try_reclaim(&mut self) -> Result<Vec<u8>> {
-        match self.state.replace(Reclaim::Closed) {
-            Reclaim::Published => {
-                self.state.set(Reclaim::Published);
-                Err(Error::StillPublished)
+        let mut state = self.state.lock().expect("export state poisoned");
+        match &mut *state {
+            Reclaim::Published => Err(Error::StillPublished),
+            Reclaim::Ready(bytes) => {
+                let bytes = std::mem::take(bytes);
+                *state = Reclaim::Closed;
+                Ok(bytes)
             }
-            Reclaim::Ready(bytes) => Ok(bytes),
             Reclaim::Closed => Err(Error::Closed),
         }
     }
@@ -162,6 +163,12 @@ pub(crate) struct RingMemory {
     base: *const u8,
     protocol: u32,
 }
+
+// SAFETY: the private receipt never reclaims the Vec. Retirement moves its
+// ownership into the receipt's Arc without touching or freeing its bytes.
+// The only local access is checked copy-out, even after endpoint close.
+unsafe impl Send for RingMemory {}
+unsafe impl Sync for RingMemory {}
 
 impl RingMemory {
     pub(crate) fn publish(ep: &mut Endpoint, size: usize) -> Result<Self> {
@@ -241,6 +248,11 @@ pub(crate) struct RingControl {
     base: *mut u32,
 }
 
+// SAFETY: same lifetime hold as RingMemory. Only aligned atomic stores access
+// the words locally, and the remote grant is read-only.
+unsafe impl Send for RingControl {}
+unsafe impl Sync for RingControl {}
+
 impl RingControl {
     pub(crate) fn publish(ep: &mut Endpoint) -> Result<Self> {
         if ep.protocol != FI_PROTO_RDMA_CM_IB_RC || !ep.domain().virtual_addresses() {
@@ -279,14 +291,15 @@ impl RingControl {
 
 pub(crate) struct Export {
     buffer: Buffer,
-    state: Rc<Cell<Reclaim>>,
+    state: Arc<Mutex<Reclaim>>,
 }
 
 impl Export {
     pub(crate) fn retire(self, endpoint_closed: bool) -> Result<()> {
-        self.state.set(Reclaim::Closed);
+        let mut state = self.state.lock().expect("export state poisoned");
+        *state = Reclaim::Closed;
         if endpoint_closed {
-            self.state.set(Reclaim::Ready(self.buffer.into_vec()?));
+            *state = Reclaim::Ready(self.buffer.into_vec()?);
         } else {
             // Inbound accesses may still be active. Keep the registration and allocation.
             std::mem::forget(self.buffer);
@@ -329,7 +342,7 @@ impl Endpoint {
         let capacity = data.len();
         let buffer = Buffer::new(self.domain(), data, access.flags())?;
         let descriptor = RemoteRegion::new(address, buffer.key()?, capacity, access)?;
-        let state = Rc::new(Cell::new(Reclaim::Published));
+        let state = Arc::new(Mutex::new(Reclaim::Published));
         self.exports.push(Export {
             buffer,
             state: state.clone(),

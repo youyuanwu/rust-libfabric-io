@@ -1,5 +1,5 @@
 use clap::Parser;
-use libfabric_io_bench::{DRAIN, Options, Result, SETUP, drain, measure, run};
+use libfabric_io_bench::{DRAIN, Options, Result, SETUP, Stream, drain, measure, run};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,6 +22,14 @@ struct Args {
     report: String,
 }
 
+async fn preflight(stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) -> Result {
+    stream.write_all(b"x").await?;
+    if stream.read_u8().await? != b'x' {
+        return Err("invalid preflight echo".into());
+    }
+    Ok(())
+}
+
 fn main() -> Result {
     let args = Args::parse();
     let opts = args.opts;
@@ -34,7 +42,7 @@ fn main() -> Result {
         .and_then(|d| d.checked_add(DRAIN))
         .and_then(|d| tokio::time::Instant::now().checked_add(d).map(|_| d))
         .ok_or("benchmark deadline overflow")?;
-    run(async {
+    run(&opts, async {
         let fabric = opts.fabric(args.connect, false)?;
         let mut drivers = JoinSet::new();
         let mut streams = Vec::with_capacity(opts.connections);
@@ -44,18 +52,16 @@ fn main() -> Result {
             } else {
                 fabric.connect(SETUP)?
             };
-            let (stream, driver) = opts.stream(ep)?;
-            opts.drive(&mut drivers, driver);
-            streams.push(stream);
+            streams.push(opts.start(ep, &mut drivers)?);
         }
 
         // Ring setup runs in the drivers. Finish it before starting the clock,
         // even when the requested warmup is zero.
         timeout(SETUP, async {
             for stream in &mut streams {
-                stream.write_all(b"x").await?;
-                if stream.read_u8().await? != b'x' {
-                    return Err("invalid preflight echo".into());
+                match stream {
+                    Stream::Local(io) => preflight(io).await?,
+                    Stream::Shared(io) => preflight(io).await?,
                 }
             }
             Result::Ok(())
