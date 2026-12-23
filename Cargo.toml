@@ -10,4 +10,21 @@ repository = "https://github.com/youyuanwu/rust-libfabric-io"
 [workspace.dependencies]
 libfabric-io-sys = { path = "libfabric-io-sys", version = "0.0.1" }
 libfabric-io = { path = "libfabric-io", version = "0.0.1" }
+bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
+cc = "1"
+event-listener = "5"
+futures-channel = "0.3"
+futures-io = "0.3"
+futures-util = { version = "0.3", default-features = false }
+http = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
+pkg-config = "0.3"
+socket2 = "0.6"
+thiserror = "2"
+tokio = "1.54"
+tokio-stream = "0.1"
+tonic = { version = "0.14", default-features = false }
+tonic-prost = "0.14"
+tower-service = "0.3"
+tracing = "0.1"

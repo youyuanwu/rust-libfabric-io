@@ -8,15 +8,15 @@ description = "Tonic gRPC over caller-driven libfabric byte streams"
 
 [dependencies]
 libfabric-io = { workspace = true, features = ["tokio"] }
-http = "1"
-hyper-util = { version = "0.1", features = ["tokio"] }
-tokio = { version = "1.54", features = ["io-util", "macros", "sync"] }
-tokio-stream = "0.1"
-tonic = { version = "0.14", default-features = false, features = ["server", "channel"] }
-tower-service = "0.3"
+http.workspace = true
+hyper-util.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "sync"] }
+tokio-stream.workspace = true
+tonic = { workspace = true, features = ["server", "channel"] }
+tower-service.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1.54", features = ["rt-multi-thread", "time"] }
-tonic = { version = "0.14", default-features = false, features = ["router"] }
-tonic-prost = "0.14"
-tracing = "0.1"
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tonic = { workspace = true, features = ["router"] }
+tonic-prost.workspace = true
+tracing.workspace = true

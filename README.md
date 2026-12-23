@@ -10,7 +10,12 @@ for [tonic gRPC](#tonic-grpc).
 
 ## Build and test
 
-From this workspace's root, with Rust 2024 edition support and Ubuntu packages:
+Rustup and [CI](.github/workflows/ci.yml) use the version pinned in
+[rust-toolchain.toml](rust-toolchain.toml). CI builds the release workspace,
+runs Clippy with warnings denied, and runs the workspace tests with the TCP
+provider. Tests that require unavailable providers skip their checks.
+
+From this workspace's root on Ubuntu:
 
 ```sh
 sudo apt install build-essential libclang-dev pkg-config libfabric-dev libfabric-bin
@@ -23,7 +28,7 @@ cargo test --locked --features tokio
 The [smoke test](libfabric-io-sys/tests/discovery.rs) lists matching message
 providers on IPv4 loopback and opens and closes a TCP fabric and domain.
 It requires the TCP provider, not an RDMA device. To isolate it from other
-providers, run `FI_PROVIDER=tcp cargo test --locked`.
+providers and match CI, run `FI_PROVIDER=tcp cargo test --locked --release --workspace`.
 
 On Ubuntu 24.04 with libfabric 1.17, opening a verbs domain while another
 thread exits can crash the process in the native memory monitor. The
@@ -237,26 +242,30 @@ trip. Partial reads retain the slot. Consuming
 or discarding the last byte returns credit; local WRITE completion does not.
 Keep reads progressing during large full-duplex writes.
 
-The `LFC1` wire protocol is specific to this library, not compatible with
-verbs `rdma-io` rings:
+The credit-ring protocols are specific to this library, not compatible with
+verbs `rdma-io` rings. Both peers must select the same version:
 
-- Each peer sends `LFC1` followed by a 25-byte write-only region descriptor.
+- Each peer sends `LFC1` or `LFC2` followed by a 25-byte write-only region descriptor.
   Subsequent events all use ordered `fi_writedata`, including controls.
   TCP delivers unsolicited events; `FI_RX_CQ_DATA` endpoints prepost and
   replenish notification receives before spending or returning credit.
-- CQ data `1..=65536` gives the payload length in the next cyclic slot.
+- In the low 32 bits of CQ data, `1..=65536` gives the payload length in the next cyclic slot.
   Controls write one ignored byte outside the slots: bit 31 marks a
   cumulative credit count modulo 2^31, zero is FIN, and 65537 is DRAINED.
   After both FINs and outstanding credit sends complete, the connector
   sends DRAINED, the acceptor replies with DRAINED, and the connector
   disconnects. Unread slots remain available after successful retirement.
+- `LFC2` uses the high 32 bits for a per-direction sequence starting at zero
+  and wrapping modulo 2^32. The receiver restores posting order across payloads
+  and controls before interpreting any notification.
 
 Requires Linux x86-64 or AArch64, ordered connected RMA, at least four
 bytes of CQ data and queue depth 19. On RDMA CM InfiniBand RC with
 `FI_RX_CQ_DATA`, both rings consume receive slots in posting order, even
 when completions arrive out of order. This path does not require the
-deprecated `FI_ORDER_STRICT` completion attribute. Other paths, including
-unsolicited TCP notifications, still require strict receive completion order.
+deprecated `FI_ORDER_STRICT` completion attribute. Posted RC and providers
+with strict completion order use `LFC1`. TCP without strict completion order
+(including libfabric 2.1) uses `LFC2` and requires eight bytes of CQ data.
 
 Both rings were tested on RXE and Azure MANA with libfabric 1.17 and 2.1.
 On MANA, FD polling also needs the independent

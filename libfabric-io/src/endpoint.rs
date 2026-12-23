@@ -158,21 +158,40 @@ enum Binding {
     Datagram(AddressVector),
 }
 
-fn ordered_ring_writes(
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RingOrder {
+    Ordered,
+    Sequenced,
+    Unsupported,
+}
+
+fn ring_order(
     ep: &fi_ep_attr,
     tx: &fi_tx_attr,
     rx: &fi_rx_attr,
     write_data_requires_recv: bool,
-) -> bool {
+    cq_data_size: usize,
+) -> RingOrder {
     let order = u64::from(FI_ORDER_WAW | FI_ORDER_WAS);
+    if tx.msg_order & rx.msg_order & order != order || ep.max_order_waw_size < FRAME_SIZE {
+        return RingOrder::Unsupported;
+    }
     // RC matches notifications to posted receives in order. Both rings wait on
     // those slots in posting order, even if libfabric delivers CQEs out of order.
     let posted_rc =
         ep.type_ == FI_EP_MSG && ep.protocol == FI_PROTO_RDMA_CM_IB_RC && write_data_requires_recv;
     let strict = u64::from(FI_ORDER_STRICT);
-    tx.msg_order & rx.msg_order & order == order
-        && ep.max_order_waw_size >= FRAME_SIZE
-        && (posted_rc || rx.comp_order & strict == strict)
+    if posted_rc || rx.comp_order & strict == strict {
+        RingOrder::Ordered
+    } else if ep.type_ == FI_EP_MSG
+        && ep.protocol == FI_PROTO_SOCK_TCP
+        && !write_data_requires_recv
+        && cq_data_size >= 8
+    {
+        RingOrder::Sequenced
+    } else {
+        RingOrder::Unsupported
+    }
 }
 
 /// An established `FI_EP_MSG` or bound `FI_EP_RDM` endpoint.
@@ -185,7 +204,7 @@ pub struct Endpoint {
     pub(crate) max_depth: usize,
     pub(crate) protocol: u32,
     pub(crate) stream_role: Option<Role>,
-    pub(crate) ordered_writes: bool,
+    pub(crate) ring_order: RingOrder,
     pub(crate) ordered_fin: bool,
     pub(crate) exports: Vec<Export>,
     pub(crate) writes: WriteQueue,
@@ -200,7 +219,7 @@ impl Endpoint {
         } else {
             Binding::Connected(Fid::events(fabric, wait)?)
         };
-        let (max_depth, protocol, stream_role, ordered_writes, ordered_fin) = unsafe {
+        let (max_depth, protocol, stream_role, ring_order, ordered_fin) = unsafe {
             let info = info.0.as_ref();
             let attr = info
                 .ep_attr
@@ -231,7 +250,13 @@ impl Endpoint {
                 tx.size.min(rx.size).min(128),
                 attr.protocol,
                 stream_role,
-                ordered_ring_writes(attr, tx, rx, domain.write_data_requires_recv()),
+                ring_order(
+                    attr,
+                    tx,
+                    rx,
+                    domain.write_data_requires_recv(),
+                    domain.cq_data_size(),
+                ),
                 tx.msg_order & rx.msg_order & u64::from(FI_ORDER_SAW) != 0,
             )
         };
@@ -249,7 +274,7 @@ impl Endpoint {
             max_depth,
             protocol,
             stream_role,
-            ordered_writes,
+            ring_order,
             ordered_fin,
             exports: Vec::new(),
             writes: WriteQueue::default(),
@@ -859,7 +884,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_posted_rc_notifications_can_omit_strict_completion_order() {
+    fn ring_order_requires_ordered_writes_and_recoverable_notification_order() {
         let mut ep = fi_ep_attr {
             type_: FI_EP_MSG,
             protocol: FI_PROTO_RDMA_CM_IB_RC,
@@ -874,20 +899,21 @@ mod tests {
             msg_order: tx.msg_order,
             ..Default::default()
         };
-        assert!(ordered_ring_writes(&ep, &tx, &rx, true));
-        assert!(!ordered_ring_writes(&ep, &tx, &rx, false));
+        assert_eq!(ring_order(&ep, &tx, &rx, true, 4), RingOrder::Ordered);
+        assert_eq!(ring_order(&ep, &tx, &rx, false, 8), RingOrder::Unsupported);
 
         tx.msg_order = u64::from(FI_ORDER_WAW);
-        assert!(!ordered_ring_writes(&ep, &tx, &rx, true));
+        assert_eq!(ring_order(&ep, &tx, &rx, true, 4), RingOrder::Unsupported);
         tx.msg_order = rx.msg_order;
         ep.max_order_waw_size -= 1;
-        assert!(!ordered_ring_writes(&ep, &tx, &rx, true));
+        assert_eq!(ring_order(&ep, &tx, &rx, true, 4), RingOrder::Unsupported);
 
         ep.max_order_waw_size = FRAME_SIZE;
         ep.protocol = FI_PROTO_SOCK_TCP;
-        assert!(!ordered_ring_writes(&ep, &tx, &rx, true));
-        assert!(!ordered_ring_writes(&ep, &tx, &rx, false));
+        assert_eq!(ring_order(&ep, &tx, &rx, true, 8), RingOrder::Unsupported);
+        assert_eq!(ring_order(&ep, &tx, &rx, false, 4), RingOrder::Unsupported);
+        assert_eq!(ring_order(&ep, &tx, &rx, false, 8), RingOrder::Sequenced);
         rx.comp_order = u64::from(FI_ORDER_STRICT | FI_ORDER_DATA);
-        assert!(ordered_ring_writes(&ep, &tx, &rx, false));
+        assert_eq!(ring_order(&ep, &tx, &rx, false, 8), RingOrder::Ordered);
     }
 }

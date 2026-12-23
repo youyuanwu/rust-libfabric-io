@@ -31,7 +31,7 @@ pub(super) struct Ring<M: Threading> {
 
 impl<M: Threading> Ring<M> {
     pub(super) fn new(ep: &mut Endpoint) -> Result<Self> {
-        if !ep.ordered_writes
+        if ep.ring_order != crate::endpoint::RingOrder::Ordered
             || !ep.ordered_fin
             || !ep.domain().supports_rma()
             || !ep.domain().write_data_requires_recv()
