@@ -40,16 +40,10 @@ Applications should set this according to their own process count.
 
 ## Local RXE benchmarks
 
-[libfabric-io-bench](libfabric-io-bench/) builds `libfabric-bench-client` and
-`libfabric-bench-server` in this workspace. No `rdma-io` checkout is required.
-
-```sh
-cargo build --release --locked -p libfabric-io-bench
-```
-
-Collection and reporting now live in [net-bench](https://github.com/youyuanwu/net-bench).
+The Rust benchmark endpoints, collection and reporting live in
+[net-bench](https://github.com/youyuanwu/net-bench).
 Run these commands **in that checkout** with an active RXE link. The runner
-builds the selected endpoints from its pinned submodules, pins each process to
+builds its endpoints against pinned transport libraries, pins each process to
 separate physical cores and writes results under `build/bench/`.
 
 ```sh
