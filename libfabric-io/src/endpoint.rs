@@ -158,6 +158,23 @@ enum Binding {
     Datagram(AddressVector),
 }
 
+fn ordered_ring_writes(
+    ep: &fi_ep_attr,
+    tx: &fi_tx_attr,
+    rx: &fi_rx_attr,
+    write_data_requires_recv: bool,
+) -> bool {
+    let order = u64::from(FI_ORDER_WAW | FI_ORDER_WAS);
+    // RC matches notifications to posted receives in order. Both rings wait on
+    // those slots in posting order, even if libfabric delivers CQEs out of order.
+    let posted_rc =
+        ep.type_ == FI_EP_MSG && ep.protocol == FI_PROTO_RDMA_CM_IB_RC && write_data_requires_recv;
+    let strict = u64::from(FI_ORDER_STRICT);
+    tx.msg_order & rx.msg_order & order == order
+        && ep.max_order_waw_size >= FRAME_SIZE
+        && (posted_rc || rx.comp_order & strict == strict)
+}
+
 /// An established `FI_EP_MSG` or bound `FI_EP_RDM` endpoint.
 /// A failed completion wait retires the connection, including on timeout.
 pub struct Endpoint {
@@ -209,16 +226,12 @@ impl Endpoint {
             } else {
                 None
             };
-            let order = u64::from(FI_ORDER_WAW | FI_ORDER_WAS);
-            let ordered_writes = tx.msg_order & rx.msg_order & order == order
-                && attr.max_order_waw_size >= FRAME_SIZE
-                && rx.comp_order & u64::from(FI_ORDER_STRICT) == u64::from(FI_ORDER_STRICT);
             // Bound the shared CQ reservation to 128 sends plus 128 receives.
             (
                 tx.size.min(rx.size).min(128),
                 attr.protocol,
                 stream_role,
-                ordered_writes,
+                ordered_ring_writes(attr, tx, rx, domain.write_data_requires_recv()),
                 tx.msg_order & rx.msg_order & u64::from(FI_ORDER_SAW) != 0,
             )
         };
@@ -838,5 +851,43 @@ impl Drop for Buffer {
         if let Err(error) = self.deregister() {
             tracing::error!(%error, "deregistration failed; retaining buffer");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_posted_rc_notifications_can_omit_strict_completion_order() {
+        let mut ep = fi_ep_attr {
+            type_: FI_EP_MSG,
+            protocol: FI_PROTO_RDMA_CM_IB_RC,
+            max_order_waw_size: FRAME_SIZE,
+            ..Default::default()
+        };
+        let mut tx = fi_tx_attr {
+            msg_order: u64::from(FI_ORDER_WAW | FI_ORDER_WAS),
+            ..Default::default()
+        };
+        let mut rx = fi_rx_attr {
+            msg_order: tx.msg_order,
+            ..Default::default()
+        };
+        assert!(ordered_ring_writes(&ep, &tx, &rx, true));
+        assert!(!ordered_ring_writes(&ep, &tx, &rx, false));
+
+        tx.msg_order = u64::from(FI_ORDER_WAW);
+        assert!(!ordered_ring_writes(&ep, &tx, &rx, true));
+        tx.msg_order = rx.msg_order;
+        ep.max_order_waw_size -= 1;
+        assert!(!ordered_ring_writes(&ep, &tx, &rx, true));
+
+        ep.max_order_waw_size = FRAME_SIZE;
+        ep.protocol = FI_PROTO_SOCK_TCP;
+        assert!(!ordered_ring_writes(&ep, &tx, &rx, true));
+        assert!(!ordered_ring_writes(&ep, &tx, &rx, false));
+        rx.comp_order = u64::from(FI_ORDER_STRICT | FI_ORDER_DATA);
+        assert!(ordered_ring_writes(&ep, &tx, &rx, false));
     }
 }
