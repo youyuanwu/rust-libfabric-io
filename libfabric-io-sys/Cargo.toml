@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 description = "Raw Rust bindings to the OpenFabrics Interfaces (libfabric)"
 links = "fabric"
+build = "build.rs"
 
 [dependencies]
 libc.workspace = true
