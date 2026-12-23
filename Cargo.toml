@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["libfabric-io-sys", "libfabric-io", "libfabric-io-tonic", "libfabric-io-bench"]
+members = ["libfabric-io-sys", "libfabric-io", "libfabric-io-tonic"]
 
 [workspace.package]
 edition = "2024"
