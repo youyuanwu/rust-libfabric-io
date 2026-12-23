@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfabric-dev \
+            libclang-dev \
+            pkg-config
+
+      - name: Set up Rust and Cargo cache
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: clippy
+          cache: true
+
+      - name: Build Rust workspace
+        run: cargo build --locked --release --workspace
+
+      - name: Clippy
+        run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
+
+      - name: Test Rust workspace with the TCP provider
+        env:
+          FI_PROVIDER: tcp
+        run: cargo test --locked --release --workspace

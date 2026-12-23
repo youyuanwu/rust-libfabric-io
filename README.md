@@ -10,7 +10,12 @@ for [tonic gRPC](#tonic-grpc).
 
 ## Build and test
 
-From this workspace's root, with Rust 2024 edition support and Ubuntu packages:
+Rustup and [CI](.github/workflows/ci.yml) use the version pinned in
+[rust-toolchain.toml](rust-toolchain.toml). CI builds the release workspace,
+runs Clippy with warnings denied, and runs the workspace tests with the TCP
+provider. Tests that require unavailable providers skip their checks.
+
+From this workspace's root on Ubuntu:
 
 ```sh
 sudo apt install build-essential libclang-dev pkg-config libfabric-dev libfabric-bin
@@ -23,7 +28,7 @@ cargo test --locked --features tokio
 The [smoke test](libfabric-io-sys/tests/discovery.rs) lists matching message
 providers on IPv4 loopback and opens and closes a TCP fabric and domain.
 It requires the TCP provider, not an RDMA device. To isolate it from other
-providers, run `FI_PROVIDER=tcp cargo test --locked`.
+providers and match CI, run `FI_PROVIDER=tcp cargo test --locked --release --workspace`.
 
 On Ubuntu 24.04 with libfabric 1.17, opening a verbs domain while another
 thread exits can crash the process in the native memory monitor. The

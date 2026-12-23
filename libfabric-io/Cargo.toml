@@ -12,15 +12,15 @@ tokio = ["dep:tokio"]
 [dependencies]
 libfabric-io-sys.workspace = true
 libc.workspace = true
-event-listener = "5"
-futures-channel = "0.3"
-futures-io = "0.3"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-socket2 = "0.6"
-thiserror = "2"
-tokio = { version = "1.54", features = ["net", "rt"], optional = true }
-tracing = "0.1"
+event-listener.workspace = true
+futures-channel.workspace = true
+futures-io.workspace = true
+futures-util = { workspace = true, features = ["std"] }
+socket2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt"], optional = true }
+tracing.workspace = true
 
 [dev-dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["io"] }
-tokio = { version = "1.54", features = ["io-util", "macros", "rt-multi-thread", "time"] }
+futures-util = { workspace = true, features = ["io"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

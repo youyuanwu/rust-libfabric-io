@@ -11,6 +11,6 @@ links = "fabric"
 libc.workspace = true
 
 [build-dependencies]
-bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
-cc = "1"
-pkg-config = "0.3"
+bindgen.workspace = true
+cc.workspace = true
+pkg-config.workspace = true
