@@ -507,6 +507,54 @@ fn read_ring_partial_consumption_and_padding() -> Result {
     )
 }
 
+fn credit_peer(ep: &mut Endpoint) -> libfabric_io::Result<(RemoteRegion, bool)> {
+    let mut token = [0; 29];
+    assert_eq!(ep.recv(&mut token, WAIT)?, token.len());
+    assert!(matches!(&token[..4], b"LFC1" | b"LFC2"));
+    let target = RemoteRegion::from_bytes(token[4..].try_into().unwrap())?;
+    let grant = ep.export(vec![0; target.capacity()], target.access())?;
+    token[4..].copy_from_slice(&grant.descriptor().to_bytes());
+    ep.send(&token, WAIT)?;
+    Ok((target, &token[..4] == b"LFC2"))
+}
+
+#[test]
+fn credit_delivers_payloads_before_fin_in_sequence_order() -> Result {
+    ring_pair(
+        c"tcp",
+        false,
+        async |mut ep| {
+            let (target, sequenced) = credit_peer(&mut ep)?;
+            let control = target.capacity() - 1;
+            let seq = if sequenced { 1_u64 << 32 } else { 0 };
+            if sequenced {
+                // Simulate CQ delivery of FIN and the second slot before the first.
+                ep.write_with_data(target, control, &[0], 2 * seq, WAIT)?;
+                ep.write_with_data(target, 65536, b"bc", seq | 2, WAIT)?;
+                ep.write_with_data(target, 0, b"a", 1, WAIT)?;
+            } else {
+                ep.write_with_data(target, 0, b"a", 1, WAIT)?;
+                ep.write_with_data(target, 65536, b"bc", 2, WAIT)?;
+                ep.write_with_data(target, control, &[0], 0, WAIT)?;
+            }
+            assert_eq!(ep.recv_write_data(WAIT)?, 0);
+            ep.write_with_data(target, control, &[0], (3 * seq) | 65537, WAIT)?;
+            assert_eq!(ep.recv_write_data(WAIT)?, seq | 65537);
+            Ok(())
+        },
+        async |ep| {
+            let (mut stream, driver) = ep.into_credit_ring()?;
+            let (close, progress) = tokio::join!(stream.close(), driver.run());
+            progress?;
+            close?;
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).await?;
+            assert_eq!(data, b"abc");
+            Ok(())
+        },
+    )
+}
+
 #[test]
 fn credit_rejects_unearned_advance() -> Result {
     let (finish, wait) = futures_channel::oneshot::channel();
@@ -514,13 +562,7 @@ fn credit_rejects_unearned_advance() -> Result {
         c"tcp",
         false,
         async move |mut ep| {
-            let mut token = [0; 29];
-            assert_eq!(ep.recv(&mut token, WAIT)?, token.len());
-            assert_eq!(&token[..4], b"LFC1");
-            let target = RemoteRegion::from_bytes(token[4..].try_into()?)?;
-            let grant = ep.export(vec![0; target.capacity()], target.access())?;
-            token[4..].copy_from_slice(&grant.descriptor().to_bytes());
-            ep.send(&token, WAIT)?;
+            let (target, _) = credit_peer(&mut ep)?;
             ep.write_with_data(target, target.capacity() - 1, &[0], 0x8000_0001, WAIT)?;
             wait.await?;
             Ok(())
