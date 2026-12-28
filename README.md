@@ -8,6 +8,11 @@ reliable datagrams, RMA and 64-bit atomics over
 [libfabric-io-tonic](libfabric-io-tonic/) adapts the three byte streams
 for [tonic gRPC](#tonic-grpc).
 
+See the [stream protocol specifications](docs/protocol/README.md) for
+[SEND/RECV](docs/protocol/send-recv.md), [LFC1/LFC2 credit rings](docs/protocol/credit-ring.md)
+and [LFR2 read rings](docs/protocol/read-ring.md), including wire examples
+and shutdown sequences.
+
 ## Build and test
 
 Rustup and [CI](.github/workflows/ci.yml) use the version pinned in
