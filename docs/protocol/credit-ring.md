@@ -1,6 +1,8 @@
 # Libfabric credit ring (LFC1 and LFC2)
 
-[Protocol index](README.md) | [Implementation](../../libfabric-io/src/stream/credit.rs) |
+[Protocol index](README.md) | [Runtime](../../libfabric-io/src/stream/credit.rs) |
+[Wire codec](../../libfabric-io/src/stream/credit/wire.rs) |
+[LFC2 reordering](../../libfabric-io/src/stream/credit/reorder.rs) |
 [Peer tests](../../libfabric-io/tests/stream.rs)
 
 Each direction circulates eight fixed payload slots. Unlike the native
