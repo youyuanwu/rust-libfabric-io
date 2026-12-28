@@ -241,7 +241,7 @@ impl RingMemory {
     }
 }
 
-/// Two independently updated, native-endian words. Only external RC reads
+/// Three independently updated, native-endian words. Only external RC reads
 /// are allowed; a userspace provider could race the stores with a memcpy.
 pub(crate) struct RingControl {
     grant: ExportedRegion,
@@ -260,7 +260,7 @@ impl RingControl {
                 "live control words require RDMA CM InfiniBand RC",
             ));
         }
-        let mut bytes = vec![0u8; 8];
+        let mut bytes = vec![0u8; 12];
         let base = bytes.as_mut_ptr().cast::<u32>();
         if !base.cast::<AtomicU32>().is_aligned() {
             return Err(Error::Unsupported("unaligned control words"));
@@ -277,12 +277,16 @@ impl RingControl {
         self.store(0, head);
     }
 
+    pub(crate) fn publish_reposts(&self, count: u32) {
+        self.store(1, count);
+    }
+
     pub(crate) fn ready(&self) {
-        self.store(1, u32::MAX);
+        self.store(2, u32::MAX);
     }
 
     fn store(&self, index: usize, value: u32) {
-        assert!(index < 2);
+        assert!(index < 3);
         // SAFETY: as for RingMemory, the private grant pins the allocation
         // even after retirement. No local non-atomic access overlaps a store.
         unsafe { AtomicU32::from_ptr(self.base.add(index)) }.store(value, Ordering::Release);

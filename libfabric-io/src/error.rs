@@ -9,6 +9,9 @@ pub enum Error {
     #[cfg(feature = "tokio")]
     #[error("wait descriptor: {0}")]
     Wait(#[from] std::io::Error),
+    #[cfg(feature = "tokio")]
+    #[error("endpoint retirement task: {0}")]
+    Retirement(#[from] tokio::task::JoinError),
     #[error("{operation}: {message} (FI errno {code}, provider errno {provider_code})")]
     Fabric {
         operation: &'static str,
