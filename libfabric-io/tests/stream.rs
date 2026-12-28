@@ -1,7 +1,8 @@
 use futures_util::FutureExt;
 use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 use libfabric_io::{
-    ByteStream, Endpoint, Error, FabricInfo, RemoteAccess, RemoteRegion, StreamDriver,
+    ByteStream, Endpoint, Error, Fabric, FabricInfo, Listener, Local, RemoteAccess, RemoteRegion,
+    Shared, StreamDriver, Threading,
 };
 use std::ffi::CStr;
 use std::io::{ErrorKind, IoSlice};
@@ -9,6 +10,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 type Result = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type Connection<M = Local> = (ByteStream<M>, StreamDriver<M>);
 const WAIT: Duration = Duration::from_secs(5);
 
 fn run(work: impl Future<Output = Result>) -> Result {
@@ -18,13 +20,32 @@ fn run(work: impl Future<Output = Result>) -> Result {
         .block_on(async { tokio::time::timeout(WAIT, work).await? })
 }
 
-fn pair(
+fn message_pair<C: Threading, S: Threading>(
     provider: &'static CStr,
     fd: bool,
-    client: impl AsyncFnOnce(Endpoint) -> Result + Send,
-    server: impl AsyncFnOnce(Endpoint) -> Result,
+    client: impl AsyncFnOnce(Connection<C>) -> Result + Send,
+    server: impl AsyncFnOnce(Connection<S>) -> Result,
 ) -> Result {
-    endpoints(provider, fd, false, client, server)
+    endpoints(
+        provider,
+        false,
+        async move |fabric| {
+            let pair = if fd {
+                fabric.connect_stream_fd(WAIT)?
+            } else {
+                fabric.connect_stream(WAIT)?
+            };
+            client(pair).await
+        },
+        async move |mut listener| {
+            let pair = if fd {
+                listener.accept_stream_fd(WAIT)?
+            } else {
+                listener.accept_stream(WAIT)?
+            };
+            server(pair).await
+        },
+    )
 }
 
 fn ring_pair(
@@ -33,15 +54,33 @@ fn ring_pair(
     client: impl AsyncFnOnce(Endpoint) -> Result + Send,
     server: impl AsyncFnOnce(Endpoint) -> Result,
 ) -> Result {
-    endpoints(provider, fd, true, client, server)
+    endpoints(
+        provider,
+        true,
+        async move |fabric| {
+            let ep = if fd {
+                fabric.connect_fd(WAIT)?
+            } else {
+                fabric.connect(WAIT)?
+            };
+            client(ep).await
+        },
+        async move |mut listener| {
+            let ep = if fd {
+                listener.accept_fd(WAIT)?
+            } else {
+                listener.accept(WAIT)?
+            };
+            server(ep).await
+        },
+    )
 }
 
 fn endpoints(
     provider: &'static CStr,
-    fd: bool,
     rma: bool,
-    client: impl AsyncFnOnce(Endpoint) -> Result + Send,
-    server: impl AsyncFnOnce(Endpoint) -> Result,
+    client: impl AsyncFnOnce(Fabric) -> Result + Send,
+    server: impl AsyncFnOnce(Listener) -> Result,
 ) -> Result {
     let info = if provider == c"verbs" {
         let local = if rma {
@@ -67,7 +106,7 @@ fn endpoints(
             .find(|info| info.provider_name() == provider)
             .expect("TCP loopback")
     };
-    let mut listener = info.open()?.listen()?;
+    let listener = info.open()?.listen()?;
     let addr = listener.local_addr()?;
     std::thread::scope(|scope| {
         let peer = scope.spawn(move || -> Result {
@@ -81,35 +120,30 @@ fn endpoints(
                 .find(|info| info.provider_name() == provider)
                 .expect("matching provider")
                 .open()?;
-            let ep = if fd {
-                fabric.connect_fd(WAIT)?
-            } else {
-                fabric.connect(WAIT)?
-            };
-            run(client(ep))
+            run(client(fabric))
         });
-        let ep = if fd {
-            listener.accept_fd(WAIT)?
-        } else {
-            listener.accept(WAIT)?
-        };
-        let result = run(server(ep));
+        let result = run(server(listener));
         let client_result = peer.join().unwrap();
         result?;
         client_result
     })
 }
 
-fn stream(ep: Endpoint) -> libfabric_io::Result<(ByteStream, StreamDriver)> {
-    if ep.domain().supports_rma() {
-        ep.into_credit_ring()
-    } else {
-        ep.into_stream()
-    }
+fn credit_pair(
+    provider: &'static CStr,
+    fd: bool,
+    client: impl AsyncFnOnce(Connection) -> Result + Send,
+    server: impl AsyncFnOnce(Connection) -> Result,
+) -> Result {
+    ring_pair(
+        provider,
+        fd,
+        async move |ep| client(ep.into_credit_ring()?).await,
+        async move |ep| server(ep.into_credit_ring()?).await,
+    )
 }
 
-async fn request(ep: Endpoint) -> Result {
-    let (mut stream, driver) = stream(ep)?;
+async fn request((mut stream, driver): Connection) -> Result {
     let io = async move {
         assert_eq!(stream.read(&mut []).await?, 0);
         assert_eq!(stream.write(&[]).await?, 0);
@@ -150,8 +184,7 @@ async fn request(ep: Endpoint) -> Result {
     io
 }
 
-async fn respond(ep: Endpoint) -> Result {
-    let (mut stream, driver) = stream(ep)?;
+async fn respond((mut stream, driver): Connection) -> Result {
     let io = async move {
         let mut data = Vec::new();
         stream.read_to_end(&mut data).await?;
@@ -170,24 +203,85 @@ async fn respond(ep: Endpoint) -> Result {
 
 #[test]
 fn tcp_half_close_and_partial_reads() -> Result {
-    pair(c"tcp", false, request, respond)
+    message_pair(c"tcp", false, request, respond)
+}
+
+#[test]
+fn connection_addresses_require_the_matching_driver() -> Result {
+    let mut listener = FabricInfo::for_listen(([127, 0, 0, 1], 0).into())?
+        .into_iter()
+        .find(|info| info.provider_name() == c"tcp")
+        .unwrap()
+        .open()?
+        .listen()?;
+    let addr = listener.local_addr()?;
+    let peer = std::thread::spawn(move || {
+        FabricInfo::for_connect(addr)?
+            .into_iter()
+            .find(|info| info.provider_name() == c"tcp")
+            .unwrap()
+            .open()?
+            .connect_stream::<Shared>(WAIT)
+    });
+    let (server, accept) = listener.accept_stream::<Shared>(WAIT)?;
+    let (client, connect) = peer.join().unwrap()?;
+    let (local, remote) = accept.connection_addrs(&server)?;
+    assert_eq!(local, addr);
+    assert_eq!(connect.connection_addrs(&client)?, (remote, local));
+    assert!(matches!(
+        connect.connection_addrs(&server),
+        Err(Error::InvalidArgument(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn preposted_accept_interoperates_with_plain_sends() -> Result {
+    endpoints(
+        c"tcp",
+        false,
+        async |fabric| {
+            let mut ep = fabric.connect(WAIT)?;
+            ep.send(&[2], WAIT)?;
+            ep.send(&[], WAIT)?;
+            let mut buf = [0; 2];
+            assert_eq!(ep.recv(&mut buf, WAIT)?, 2);
+            assert_eq!(&buf, b"OK");
+            assert_eq!(ep.recv(&mut buf, WAIT)?, 0);
+            assert_eq!(ep.recv(&mut buf, WAIT)?, 1);
+            assert_eq!(buf[0], 2);
+            ep.close()?;
+            Ok(())
+        },
+        async |mut listener| {
+            let (mut stream, driver) = listener.accept_stream::<Local>(WAIT)?;
+            let exchange = async {
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await?;
+                assert_eq!(request, [2]);
+                stream.write_all(b"OK").await?;
+                stream.close().await
+            };
+            let (io, progress) = tokio::join!(exchange, driver.run());
+            progress?;
+            io?;
+            Ok(())
+        },
+    )
 }
 
 #[test]
 fn verbs_half_close_and_partial_reads() -> Result {
-    pair(c"verbs", false, request, respond)
+    message_pair(c"verbs", false, request, respond)
 }
 
 #[test]
 fn verbs_message_window_is_posted_before_the_first_completion() -> Result {
-    let (ready, start) = std::sync::mpsc::channel();
     let (flushed, burst) = std::sync::mpsc::channel();
-    pair(
+    message_pair::<Local, Local>(
         c"verbs",
         false,
-        async move |ep| {
-            let (mut stream, driver) = ep.into_stream()?;
-            start.recv_timeout(WAIT)?;
+        async move |(mut stream, driver)| {
             let send = async move {
                 for i in 1..=8 {
                     stream.write_all(&vec![i; i as usize]).await?;
@@ -201,11 +295,7 @@ fn verbs_message_window_is_posted_before_the_first_completion() -> Result {
             progress?;
             io
         },
-        async move |ep| {
-            let (mut stream, driver) = ep.into_stream()?;
-            let mut progress = std::pin::pin!(driver.run());
-            assert!(progress.as_mut().now_or_never().is_none());
-            ready.send(())?;
+        async move |(mut stream, driver)| {
             // Without a full preposted window the RC sender stalls on RNR:
             // no receive processing is allowed until all eight SENDs complete.
             burst.recv_timeout(WAIT)?;
@@ -220,7 +310,7 @@ fn verbs_message_window_is_posted_before_the_first_completion() -> Result {
                 );
                 stream.close().await
             };
-            let (io, progress) = tokio::join!(read, progress);
+            let (io, progress) = tokio::join!(read, driver.run());
             progress?;
             io?;
             Ok(())
@@ -230,8 +320,7 @@ fn verbs_message_window_is_posted_before_the_first_completion() -> Result {
 
 #[test]
 fn shared_messages_keep_unread_slots_after_retirement() -> Result {
-    async fn exchange(ep: Endpoint) -> Result {
-        let (mut stream, driver) = ep.into_shared_stream()?;
+    async fn exchange((mut stream, driver): Connection<Shared>) -> Result {
         let send = async {
             for i in 1..=3 {
                 stream.write_all(&[i; 17]).await?;
@@ -246,17 +335,17 @@ fn shared_messages_keep_unread_slots_after_retirement() -> Result {
         assert_eq!(data, [[1; 17], [2; 17], [3; 17]].concat());
         Ok(())
     }
-    pair(c"verbs", false, exchange, exchange)
+    message_pair(c"verbs", false, exchange, exchange)
 }
 
 #[test]
 fn tcp_credit_half_close() -> Result {
-    ring_pair(c"tcp", false, request, respond)
+    credit_pair(c"tcp", false, request, respond)
 }
 
 #[test]
 fn verbs_credit_half_close() -> Result {
-    ring_pair(c"verbs", false, request, respond)
+    credit_pair(c"verbs", false, request, respond)
 }
 
 fn credit_window(provider: &'static CStr) -> Result {
@@ -349,7 +438,12 @@ fn credit_requires_rma_discovery() -> Result {
         assert!(matches!(ep.into_credit_ring(), Err(Error::Unsupported(_))));
         Ok(())
     }
-    pair(c"tcp", false, check, check)
+    endpoints(
+        c"tcp",
+        false,
+        async |fabric| check(fabric.connect(WAIT)?).await,
+        async |mut listener| check(listener.accept(WAIT)?).await,
+    )
 }
 
 #[test]
@@ -685,54 +779,46 @@ fn credit_rejects_unearned_advance() -> Result {
     )
 }
 
-fn release_drains(rma: bool) -> Result {
-    endpoints(
-        c"tcp",
-        false,
-        rma,
-        async |ep| {
-            let (stream, driver) = stream(ep)?;
-            drop(stream);
-            driver.run().await?;
-            Ok(())
-        },
-        async |ep| {
-            let (mut stream, driver) = stream(ep)?;
-            let io = async move {
-                for _ in 0..32 {
-                    stream.write_all(b"discard").await?;
-                }
-                stream.close().await
-            };
-            let (io, progress) = tokio::join!(io, driver.run());
-            progress?;
-            io?;
-            Ok(())
-        },
-    )
+async fn release((stream, driver): Connection) -> Result {
+    drop(stream);
+    driver.run().await?;
+    Ok(())
+}
+
+async fn send_after_release((mut stream, driver): Connection) -> Result {
+    let io = async move {
+        for _ in 0..32 {
+            stream.write_all(b"discard").await?;
+        }
+        stream.close().await
+    };
+    let (io, progress) = tokio::join!(io, driver.run());
+    progress?;
+    io?;
+    Ok(())
 }
 
 #[test]
 fn release_drains_unread_peer_data() -> Result {
-    release_drains(false)
+    message_pair(c"tcp", false, release, send_after_release)
 }
 
 #[test]
 fn credit_release_returns_capacity_for_unread_data() -> Result {
-    release_drains(true)
+    credit_pair(c"tcp", false, release, send_after_release)
 }
 
 #[test]
 fn disconnect_without_fin_is_not_eof() -> Result {
-    pair(
+    endpoints(
         c"tcp",
         false,
-        async |ep| {
-            ep.close()?;
+        async |fabric| {
+            fabric.connect(WAIT)?.close()?;
             Ok(())
         },
-        async |ep| {
-            let (mut stream, driver) = ep.into_stream()?;
+        async |mut listener| {
+            let (mut stream, driver) = listener.accept_stream::<Local>(WAIT)?;
             let mut buf = [0; 1];
             let (read, progress) = tokio::join!(stream.read(&mut buf), driver.run());
             assert!(progress.is_err());
@@ -774,18 +860,19 @@ fn shared_fd_credit_disconnect_after_setup_is_not_eof() -> Result {
 fn parked_fd_driver_observes_disconnect_without_fin() -> Result {
     for provider in [c"tcp", c"verbs"] {
         let (close, wait) = std::sync::mpsc::channel();
-        pair(
+        endpoints(
             provider,
-            true,
-            async move |ep| {
+            false,
+            async move |fabric| {
+                let ep = fabric.connect_fd(WAIT)?;
                 wait.recv_timeout(WAIT)?;
                 ep.close()?;
                 Ok(())
             },
-            async move |ep| {
-                let (mut stream, driver) = ep.into_stream()?;
+            async move |mut listener| {
+                let (mut stream, driver) = listener.accept_stream_fd::<Local>(WAIT)?;
                 let mut progress = std::pin::pin!(driver.run_tokio());
-                // Post the receives, then poll again to arm the wait FDs.
+                // Arm the wait FDs before disconnecting the peer.
                 assert!(progress.as_mut().now_or_never().is_none());
                 assert!(progress.as_mut().now_or_never().is_none());
                 close.send(())?;
@@ -802,11 +889,10 @@ fn parked_fd_driver_observes_disconnect_without_fin() -> Result {
 
 #[test]
 fn cancellation_and_explicit_abort_fail_stream_io() -> Result {
-    pair(
+    message_pair::<Local, Local>(
         c"tcp",
         false,
-        async |ep| {
-            let (mut stream, driver) = ep.into_stream()?;
+        async |(mut stream, driver)| {
             let mut buf = [0; 1];
             assert!(stream.read(&mut buf).now_or_never().is_none());
             drop(driver);
@@ -816,8 +902,7 @@ fn cancellation_and_explicit_abort_fail_stream_io() -> Result {
             );
             Ok(())
         },
-        async |ep| {
-            let (mut stream, driver) = ep.into_stream()?;
+        async |(mut stream, driver)| {
             stream.abort();
             assert!(driver.run().await.is_err());
             assert_eq!(
@@ -830,12 +915,12 @@ fn cancellation_and_explicit_abort_fail_stream_io() -> Result {
 }
 
 #[cfg(feature = "tokio")]
-async fn duplex(ep: Endpoint) -> Result {
-    duplex_stream(stream(ep)?, 64 * 1024).await
+async fn duplex(connection: Connection) -> Result {
+    duplex_stream(connection, 64 * 1024).await
 }
 
 #[cfg(feature = "tokio")]
-async fn duplex_stream((stream, driver): (ByteStream, StreamDriver), max_write: usize) -> Result {
+async fn duplex_stream<M: Threading>((stream, driver): Connection<M>, max_write: usize) -> Result {
     let (io, progress) = tokio::join!(duplex_io(stream, max_write), driver.run_tokio());
     progress?;
     io
@@ -868,20 +953,31 @@ async fn duplex_io<M: libfabric_io::Threading>(stream: ByteStream<M>, max_write:
 
 #[cfg(feature = "tokio")]
 #[test]
+fn preposted_tcp_streams_recycle_the_window_in_fd_mode() -> Result {
+    message_pair::<Shared, Local>(
+        c"tcp",
+        true,
+        async |pair| duplex_stream(pair, 65536).await,
+        duplex,
+    )
+}
+
+#[cfg(feature = "tokio")]
+#[test]
 fn shared_streams_interoperate_with_local_drivers() -> Result {
-    async fn shared(ep: Endpoint) -> Result {
-        let (stream, driver) = if ep.domain().supports_rma() {
-            ep.into_shared_credit_ring()?
-        } else {
-            ep.into_shared_stream()?
-        };
+    async fn shared((stream, driver): Connection<Shared>) -> Result {
         let progress = tokio::spawn(driver.run_tokio());
         tokio::spawn(duplex_io(stream, 64 * 1024)).await??;
         progress.await??;
         Ok(())
     }
-    pair(c"tcp", true, shared, duplex)?;
-    ring_pair(c"tcp", true, shared, duplex)
+    message_pair(c"tcp", true, shared, duplex)?;
+    ring_pair(
+        c"tcp",
+        true,
+        async |ep| shared(ep.into_shared_credit_ring()?).await,
+        async |ep| duplex(ep.into_credit_ring()?).await,
+    )
 }
 
 #[cfg(feature = "tokio")]
@@ -904,25 +1000,25 @@ fn shared_read_ring_drives_io_on_another_thread() -> Result {
 #[cfg(feature = "tokio")]
 #[test]
 fn tokio_full_duplex_fd() -> Result {
-    pair(c"tcp", true, duplex, duplex)
+    message_pair(c"tcp", true, duplex, duplex)
 }
 
 #[cfg(feature = "tokio")]
 #[test]
 fn tokio_verbs_full_duplex_fd() -> Result {
-    pair(c"verbs", true, duplex, duplex)
+    message_pair(c"verbs", true, duplex, duplex)
 }
 
 #[cfg(feature = "tokio")]
 #[test]
 fn tokio_tcp_credit_duplex_fd() -> Result {
-    ring_pair(c"tcp", true, duplex, duplex)
+    credit_pair(c"tcp", true, duplex, duplex)
 }
 
 #[cfg(feature = "tokio")]
 #[test]
 fn tokio_verbs_credit_duplex_fd() -> Result {
-    ring_pair(c"verbs", true, duplex, duplex)
+    credit_pair(c"verbs", true, duplex, duplex)
 }
 
 #[cfg(feature = "tokio")]

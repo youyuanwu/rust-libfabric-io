@@ -1,6 +1,6 @@
 use http::uri::PathAndQuery;
-use libfabric_io::FabricInfo;
-use libfabric_io_tonic::{FabricConnectInfo, FabricConnector, FabricStream, Protocol, incoming};
+use libfabric_io::{ByteStream, Fabric, FabricInfo, Listener, Shared, StreamDriver};
+use libfabric_io_tonic::{FabricConnectInfo, FabricConnector, FabricStream, incoming};
 use std::convert::Infallible;
 use std::ffi::CStr;
 use std::future::{Ready, ready};
@@ -75,47 +75,48 @@ async fn echo(channel: Channel, payload: Vec<u8>) -> TestResult {
 }
 
 type Progress = Pin<Box<dyn Future<Output = TestResult>>>;
+type Connection = libfabric_io::Result<(FabricStream, Progress)>;
 
-fn connection(
-    ep: libfabric_io::Endpoint,
-    protocol: Protocol,
-    fd: bool,
-    shared: bool,
-) -> libfabric_io::Result<(FabricStream, Progress)> {
-    if shared {
-        let (stream, driver) = FabricStream::new_shared(ep, protocol)?;
-        let progress = tokio::spawn(async move {
+fn local(pair: (ByteStream, StreamDriver), fd: bool) -> Connection {
+    let (stream, driver) = FabricStream::new(pair)?;
+    Ok((
+        stream,
+        Box::pin(async move {
             if fd {
-                driver.run_tokio().await
+                driver.run_tokio().await?
             } else {
-                driver.run().await
+                driver.run().await?
             }
-        });
-        Ok((
-            stream,
-            Box::pin(async move {
-                progress.await??;
-                Ok(())
-            }),
-        ))
-    } else {
-        let (stream, driver) = FabricStream::new(ep, protocol)?;
-        Ok((
-            stream,
-            Box::pin(async move {
-                if fd {
-                    driver.run_tokio().await?
-                } else {
-                    driver.run().await?
-                }
-                Ok(())
-            }),
-        ))
-    }
+            Ok(())
+        }),
+    ))
 }
 
-fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool, shared: bool) -> TestResult {
-    let rma = !matches!(protocol, Protocol::SendRecv);
+fn shared(pair: (ByteStream<Shared>, StreamDriver<Shared>), fd: bool) -> Connection {
+    let (stream, driver) = FabricStream::new_shared(pair)?;
+    let progress = tokio::spawn(async move {
+        if fd {
+            driver.run_tokio().await
+        } else {
+            driver.run().await
+        }
+    });
+    Ok((
+        stream,
+        Box::pin(async move {
+            progress.await??;
+            Ok(())
+        }),
+    ))
+}
+
+fn exercise(
+    provider: &'static CStr,
+    rma: bool,
+    shared: bool,
+    connect_stream: impl FnOnce(&Fabric) -> Connection + Send,
+    accept_stream: impl FnOnce(&mut Listener) -> Connection,
+) -> TestResult {
     let info = if provider == c"verbs" {
         let Some(info) = FabricInfo::local_ipv4_rma()?.into_iter().find(|info| {
             info.provider_name() == provider && info.domain_name().to_bytes().starts_with(b"rxe")
@@ -170,12 +171,7 @@ fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool, shared: bool)
                     .find(|info| info.provider_name() == provider)
                     .expect("matching provider")
                     .open()?;
-                let ep = if fd {
-                    fabric.connect_fd(WAIT)?
-                } else {
-                    fabric.connect(WAIT)?
-                };
-                let (stream, driver) = connection(ep, protocol, fd, shared)?;
+                let (stream, driver) = connect_stream(&fabric)?;
                 request.respond(Ok(stream))?;
                 timeout(WAIT, driver).await??;
                 timeout(WAIT, calls).await???;
@@ -183,12 +179,7 @@ fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool, shared: bool)
             })
         });
         let server = runtime.block_on(async {
-            let ep = if fd {
-                listener.accept_fd(WAIT)?
-            } else {
-                listener.accept(WAIT)?
-            };
-            let (stream, driver) = connection(ep, protocol, fd, shared)?;
+            let (stream, driver) = accept_stream(&mut listener)?;
             let (accepted, streams) = incoming();
             accepted.send(Ok(stream)).await?;
             let server = tokio::spawn(
@@ -209,24 +200,60 @@ fn exercise(provider: &'static CStr, protocol: Protocol, fd: bool, shared: bool)
 
 #[test]
 fn tcp_messages_busy() -> TestResult {
-    exercise(c"tcp", Protocol::SendRecv, false, false)
+    exercise(
+        c"tcp",
+        false,
+        false,
+        |f| local(f.connect_stream(WAIT)?, false),
+        |l| local(l.accept_stream(WAIT)?, false),
+    )
 }
 
 #[test]
 fn tcp_credit_fd() -> TestResult {
-    exercise(c"tcp", Protocol::CreditRing, true, false)
+    exercise(
+        c"tcp",
+        true,
+        false,
+        |f| local(f.connect_fd(WAIT)?.into_credit_ring()?, true),
+        |l| local(l.accept_fd(WAIT)?.into_credit_ring()?, true),
+    )
 }
 
 #[test]
 fn verbs_read_fd() -> TestResult {
-    exercise(c"verbs", Protocol::ReadRing, true, false)
+    exercise(
+        c"verbs",
+        true,
+        false,
+        |f| local(f.connect_read_ring_fd(WAIT)?, true),
+        |l| local(l.accept_read_ring_fd(WAIT)?, true),
+    )
 }
 
 #[test]
 fn shared_direct_grpc() -> TestResult {
-    exercise(c"tcp", Protocol::SendRecv, false, true)?;
-    exercise(c"tcp", Protocol::CreditRing, true, true)?;
-    exercise(c"verbs", Protocol::ReadRing, true, true)
+    exercise(
+        c"tcp",
+        false,
+        true,
+        |f| shared(f.connect_stream(WAIT)?, false),
+        |l| shared(l.accept_stream(WAIT)?, false),
+    )?;
+    exercise(
+        c"tcp",
+        true,
+        true,
+        |f| shared(f.connect_fd(WAIT)?.into_shared_credit_ring()?, true),
+        |l| shared(l.accept_fd(WAIT)?.into_shared_credit_ring()?, true),
+    )?;
+    exercise(
+        c"verbs",
+        true,
+        true,
+        |f| shared(f.connect_read_ring_fd(WAIT)?, true),
+        |l| shared(l.accept_read_ring_fd(WAIT)?, true),
+    )
 }
 
 #[tokio::test]
@@ -249,7 +276,7 @@ async fn dropped_driver_fails_queued_io_instead_of_signalling_fin() -> TestResul
         wait.recv_timeout(WAIT)?;
         Ok(())
     });
-    let (mut stream, driver) = FabricStream::new(listener.accept(WAIT)?, Protocol::SendRecv)?;
+    let (mut stream, driver) = FabricStream::new(listener.accept_stream(WAIT)?)?;
     stream.write_all(&vec![1; 64 * 1024]).await?;
     assert!(
         timeout(Duration::from_millis(10), stream.write(&[2]))

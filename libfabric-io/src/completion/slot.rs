@@ -132,6 +132,17 @@ impl<M: Threading> Slot<M> {
         }
     }
 
+    pub(crate) fn prepost_recv(&mut self, ep: &AsyncEndpoint<M>) -> Result<()> {
+        // There is no CQ driver to wait on before connection establishment.
+        match ep.post_payload(Payload::Slot(self), Operation::Recv) {
+            Ok(_) => Ok(()),
+            Err(TrySubmitError::WouldBlock(_)) => {
+                Err(Error::fabric("fi_recv", FI_EAGAIN as i32, 0))
+            }
+            Err(TrySubmitError::Failed(error)) => Err(error),
+        }
+    }
+
     pub(crate) fn post_or_retry(
         &mut self,
         ep: &AsyncEndpoint<M>,

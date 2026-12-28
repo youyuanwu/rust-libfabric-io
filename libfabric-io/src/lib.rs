@@ -5,9 +5,9 @@
 //! endpoint. Setup is thread-local.
 //! Convert an [`Endpoint`] using [`Endpoint::into_local`] or [`Endpoint::into_shared`] and
 //! drive its [`CompletionDriver`] alongside the application.
-//! For ordered byte I/O, use [`Endpoint::into_stream`], [`Endpoint::into_credit_ring`]
-//! or the [`Fabric::connect_read_ring`] and [`Listener::accept_read_ring`] pair,
-//! and drive the returned [`StreamDriver`] instead.
+//! For ordered byte I/O, use [`Fabric::connect_stream`] and [`Listener::accept_stream`],
+//! [`Endpoint::into_credit_ring`], or [`Fabric::connect_read_ring`] and
+//! [`Listener::accept_read_ring`]. Drive the returned [`StreamDriver`] instead.
 
 mod atomic;
 mod completion;

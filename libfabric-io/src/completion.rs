@@ -215,6 +215,11 @@ impl Endpoint {
 }
 
 impl<M: Threading> AsyncEndpoint<M> {
+    pub(crate) fn with_endpoint<T>(&self, f: impl FnOnce(&Endpoint) -> Result<T>) -> Result<T> {
+        let guard = self.0.state.access();
+        f(&guard.as_ref().ok_or(Error::Closed)?.endpoint)
+    }
+
     pub(crate) fn take_setup_recv(&self) -> Result<Option<Submitted<Received, M>>> {
         let mut guard = self.0.state.access();
         let state = guard.as_mut().ok_or(Error::Closed)?;

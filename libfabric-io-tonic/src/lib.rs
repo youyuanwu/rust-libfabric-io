@@ -7,7 +7,7 @@
 
 mod stream;
 
-pub use stream::{FabricConnectInfo, FabricDriver, FabricStream, Protocol};
+pub use stream::{FabricConnectInfo, FabricDriver, FabricStream};
 
 use http::Uri;
 use hyper_util::rt::TokioIo;

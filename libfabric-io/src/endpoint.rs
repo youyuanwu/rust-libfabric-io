@@ -77,23 +77,30 @@ impl Fabric {
         depth: usize,
         prepare: impl FnOnce(&mut Endpoint) -> Result<()>,
     ) -> Result<Endpoint> {
+        let (mut endpoint, connect) = self.prepare_connect(timeout, wait, depth)?;
+        prepare(&mut endpoint)?;
+        connect(&endpoint)?;
+        Ok(endpoint)
+    }
+
+    pub(crate) fn prepare_connect(
+        &self,
+        timeout: Duration,
+        wait: fi_wait_obj,
+        depth: usize,
+    ) -> Result<(Endpoint, impl FnOnce(&Endpoint) -> Result<()> + '_)> {
         let timeout = milliseconds(timeout)?;
         let info = &self.info.raw;
         let dest = unsafe { (*info.0.as_ptr()).dest_addr };
         if self.info.source || dest.is_null() {
             return Err(Error::InvalidArgument("connect requires a remote address"));
         }
-        let mut endpoint = Endpoint::open(self, info, wait, depth)?;
+        let endpoint = Endpoint::open(self, info, wait, depth)?;
         endpoint.enable()?;
-        prepare(&mut endpoint)?;
-        unsafe {
-            check(
-                "fi_connect",
-                fi_connect(endpoint.ep()?.ptr(), dest, null(), 0),
-            )?
-        };
-        endpoint.wait_connected(timeout)?;
-        Ok(endpoint)
+        Ok((endpoint, move |ep: &Endpoint| {
+            unsafe { check("fi_connect", fi_connect(ep.ep()?.ptr(), dest, null(), 0))? };
+            ep.wait_connected(timeout)
+        }))
     }
 }
 
@@ -143,11 +150,23 @@ impl Listener {
         depth: usize,
         prepare: impl FnOnce(&mut Endpoint) -> Result<()>,
     ) -> Result<Endpoint> {
+        let (mut endpoint, accept) = self.prepare_accept(timeout, wait, depth)?;
+        prepare(&mut endpoint)?;
+        accept(&endpoint)?;
+        Ok(endpoint)
+    }
+
+    pub(crate) fn prepare_accept(
+        &mut self,
+        timeout: Duration,
+        wait: fi_wait_obj,
+        depth: usize,
+    ) -> Result<(Endpoint, impl FnOnce(&Endpoint) -> Result<()>)> {
         let timeout = milliseconds(timeout)?;
         let event = self.events.wait_event(FI_CONNREQ, timeout)?;
         let info =
             Info(NonNull::new(event.info).ok_or(Error::Unexpected("missing connection info"))?);
-        let mut endpoint = match Endpoint::open(&self.fabric, &info, wait, depth) {
+        let endpoint = match Endpoint::open(&self.fabric, &info, wait, depth) {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let ret = unsafe { fi_reject(self.pep.ptr(), (*event.info).handle, null(), 0) };
@@ -160,10 +179,11 @@ impl Listener {
         // fi_endpoint has consumed the request. Later failures close the endpoint
         // rather than passing the same request handle to fi_reject.
         endpoint.enable()?;
-        prepare(&mut endpoint)?;
-        unsafe { check("fi_accept", fi_accept(endpoint.ep()?.ptr(), null(), 0))? };
-        endpoint.wait_connected(timeout)?;
-        Ok(endpoint)
+        Ok((endpoint, move |ep: &Endpoint| {
+            let _info = info;
+            unsafe { check("fi_accept", fi_accept(ep.ep()?.ptr(), null(), 0))? };
+            ep.wait_connected(timeout)
+        }))
     }
 }
 
@@ -226,7 +246,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    const DEFAULT_DEPTH: usize = 128;
+    pub(crate) const DEFAULT_DEPTH: usize = 128;
     pub(crate) const INITIAL_RECV_ID: usize = 1;
 
     pub(crate) fn prepost_recv(&mut self, len: usize) -> Result<()> {

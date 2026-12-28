@@ -81,12 +81,6 @@ impl<M: Threading> Shared<M> {
 pub struct ByteStream<M: Threading = Local>(M::Ptr<Shared<M>>);
 
 impl Endpoint {
-    /// Dedicate an ordered, connected message endpoint to byte I/O.
-    /// Both peers must use this protocol from the start of the connection.
-    pub fn into_stream(self) -> Result<(ByteStream, StreamDriver)> {
-        self.stream(|_| Ok(Transport::Messages))
-    }
-
     /// Dedicate a connected RMA endpoint to a credit-controlled byte ring.
     /// Both peers must select this transport and drive setup concurrently.
     pub fn into_credit_ring(self) -> Result<(ByteStream, StreamDriver)> {
@@ -101,13 +95,6 @@ impl Endpoint {
     /// when possible: an already connected endpoint cannot prepost the setup receive.
     pub fn into_read_ring(self) -> Result<(ByteStream, StreamDriver)> {
         self.read_ring(read::ESTABLISHED_WINDOW)
-    }
-
-    /// Like [`Self::into_stream`], with a movable stream and driver.
-    pub fn into_shared_stream(
-        self,
-    ) -> Result<(ByteStream<crate::Shared>, StreamDriver<crate::Shared>)> {
-        self.stream(|_| Ok(Transport::Messages))
     }
 
     /// Like [`Self::into_credit_ring`], with a movable stream and driver.

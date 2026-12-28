@@ -4,16 +4,25 @@
 [Shared driver](../../libfabric-io/src/stream/driver.rs) |
 [Peer tests](../../libfabric-io/tests/stream.rs)
 
-Use `into_stream()` or `into_shared_stream()` on both connected endpoints.
+Use `Fabric::connect_stream()` and `Listener::accept_stream()` or their
+`_fd` variants. Select `Local` or `Shared` at construction time. An
+already connected endpoint cannot be converted to a SEND/RECV stream.
 This is the only stream that needs no RMA discovery. It uses plain
 untagged messages without CQ data. There is no token, length prefix,
 version field, remote key or byte-order conversion.
 
 ## Setup and capacity
 
-After connection establishment, convert the unused endpoint and start
-its stream driver. The driver posts the receive window and services both
-directions. No receive-window size is sent to the peer.
+The dedicated constructors enable the endpoint, register the receive
+window with the completion driver and post every receive before `fi_connect`
+or `fi_accept`. On the acceptor this follows `FI_CONNREQ`. The driver
+collects those same slots in posting order, including any that completed
+before its first poll. A failed setup retires the endpoint rather than
+continuing with a partial window.
+
+Drive both directions concurrently. No receive-window size is sent
+to the peer. Preposting changes local readiness only; a plain message
+peer following the same FIN and DRAINED rules remains wire-compatible.
 
 The stream uses `min(8, endpoint.max_async_depth())` slots **per direction**.
 Each slot holds 65,536 bytes, for 1 MiB total at full depth. Reuse local
@@ -45,8 +54,10 @@ arrived already. If none remains, it reposts the FIN slot for that marker.
 
 ```text
 Connector                                  Acceptor
+post receives                              wait for request
+fi_connect        -----------------------> post receives; fi_accept
                   FI_CONNECTED
-start driver; post receives                start driver; post receives
+start driver                               start driver
 fi_send [02]  ---------------------------> application byte 0x02
 fi_send []    ---------------------------> FIN
 reply "OK"    <--------------------------- fi_send [4f 4b]
