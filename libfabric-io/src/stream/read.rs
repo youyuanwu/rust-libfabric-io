@@ -114,7 +114,7 @@ impl<M: Threading> Ring<M> {
         let ep = &protocol.endpoint;
         let token = match ep.take_setup_recv()? {
             Some(token) => token,
-            None => super::receive(ep, Token::SIZE).await?,
+            None => protocol.receive_token(Token::SIZE).await?,
         };
         let mut posted = ep.notification_slots(self.depth() - 1)?;
         for slot in &mut posted {

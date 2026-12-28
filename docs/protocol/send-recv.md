@@ -1,6 +1,7 @@
 # Libfabric SEND/RECV
 
-[Protocol index](README.md) | [Implementation](../../libfabric-io/src/stream.rs) |
+[Protocol index](README.md) | [SEND/RECV](../../libfabric-io/src/stream/message.rs) |
+[Shared driver](../../libfabric-io/src/stream/driver.rs) |
 [Peer tests](../../libfabric-io/tests/stream.rs)
 
 Use `into_stream()` or `into_shared_stream()` on both connected endpoints.

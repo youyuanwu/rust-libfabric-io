@@ -6,15 +6,15 @@ mod wire;
 
 use self::reorder::Reorder;
 use self::wire::{COUNT_MASK, Notification, Version};
-use super::{FRAME_SIZE, Frame, Protocol, Role, prepost, receive};
+use super::{FRAME_SIZE, Frame, Protocol, Role};
 use crate::Threading;
 use crate::completion::Slot;
 use crate::endpoint::{Operation, RingOrder};
 use crate::rma::RingMemory;
 use crate::threading::Access;
-use crate::{CqData, Endpoint, Error, RemoteRegion, Result};
+use crate::{AsyncEndpoint, CqData, Endpoint, Error, RemoteRegion, Result};
 use futures_util::future::{try_join, try_join3};
-use libfabric_io_sys::FI_WRITE;
+use libfabric_io_sys::{FI_RECV, FI_WRITE};
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -56,10 +56,24 @@ impl Ring {
         })
     }
 
+    async fn prepost_notifications<M: Threading>(
+        &self,
+        ep: &AsyncEndpoint<M>,
+    ) -> Result<VecDeque<Slot<M>>> {
+        let count = if self.needs_receives { DEPTH - 1 } else { 0 };
+        let mut posted = VecDeque::with_capacity(count);
+        for _ in 0..count {
+            let mut slot = ep.slot(0, FI_RECV)?;
+            slot.post(ep, Operation::Recv).await?;
+            posted.push_back(slot);
+        }
+        Ok(posted)
+    }
+
     pub(super) async fn exchange<M: Threading>(&self, protocol: &Protocol<M>) -> Result<()> {
         let ep = &protocol.endpoint;
-        let token = receive(ep, Version::TOKEN_SIZE).await?;
-        let posted = prepost(ep, if self.needs_receives { DEPTH - 1 } else { 0 }, 0).await?;
+        let token = protocol.receive_token(Version::TOKEN_SIZE).await?;
+        let posted = self.prepost_notifications(ep).await?;
         let bytes = self.version.encode_token(self.memory.descriptor());
         let (_, token) = try_join(ep.send(bytes), token).await?;
         let peer = self.version.decode_token(token)?;

@@ -79,7 +79,8 @@ access. If closing cannot establish safe retirement, retain the storage.
 Shared Tokio drivers offload retirement to bounded blocking jobs; local
 and busy drivers retire inline. This does not change the peer protocol.
 
-[Stream driver](../../libfabric-io/src/stream.rs) |
+[Byte stream](../../libfabric-io/src/stream.rs) |
+[Stream driver](../../libfabric-io/src/stream/driver.rs) |
 [Endpoint ordering](../../libfabric-io/src/endpoint.rs) |
 [CQ allocation](../../libfabric-io/src/queue.rs) |
 [Descriptor codec and storage](../../libfabric-io/src/rma.rs)
