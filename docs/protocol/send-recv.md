@@ -4,7 +4,7 @@
 [Shared driver](../../libfabric-io/src/stream/driver.rs) |
 [Peer tests](../../libfabric-io/tests/stream.rs)
 
-Use `Fabric::connect_stream()` and `Listener::accept_stream()` or their
+Use `Fabric::connect_stream(timeout, config)` and `Listener::accept_stream(timeout, config)` or their
 `_fd` variants. Select `Local` or `Shared` at construction time. An
 already connected endpoint cannot be converted to a SEND/RECV stream.
 This is the only stream that needs no RMA discovery. It uses plain
@@ -24,19 +24,31 @@ Drive both directions concurrently. No receive-window size is sent
 to the peer. Preposting changes local readiness only; a plain message
 peer following the same FIN and DRAINED rules remains wire-compatible.
 
-The stream uses `min(8, endpoint.max_async_depth())` slots **per direction**.
-Each slot holds 65,536 bytes, for 1 MiB total at full depth. Reuse local
-registrations when the provider requires them. FIN and DRAINED use the
-same ordered message path as data, not dedicated receive queues.
+`SendRecvConfig` has independent send and receive pools. Counts must be
+positive. Each slot holds 1 to 65,536 bytes (default 65,536); configure
+each sender to fit the opposite receive buffer. There is no size negotiation.
+
+| Resource | Default | `SendRecvConfig::for_depth(n)` |
+|---|---:|---:|
+| Send slots | 1 | `n + 1` |
+| Base receive count `D` | 8 | `max(8, 2*n)` |
+| Connector posted receives | 11 | `D + 3` |
+| Acceptor posted receives | 10 | `D + 2` |
+
+The extra full-size slots allow for a delayed repost, FIN and, on the
+connector, DRAINED. They share the data FIFO, not a separate control lane.
+Each provider queue must support its requested count. The combined CQ
+reserves their sum. Each slot reuses its own local registration when
+required. Larger windows reduce exhaustion risk but are not peer credits.
 
 ## Sender and receiver
 
 | Before peer FIN | Interpretation |
 |---|---|
-| SEND of 1 to 65,536 bytes | Application data, even a single `02` |
+| Nonempty SEND fitting the receive slot | Application data, even a single `02` |
 | SEND of zero bytes | FIN for this direction |
 
-**Sender:** gather up to 65,536 bytes into the empty output slot. Returning
+**Sender:** gather up to the configured send size into the empty output slot. Returning
 `n` means the stream owns that prefix, not that the peer received it.
 There is one queued output slot. On successful posting, the driver rotates
 in a spare and can pipeline further SENDs. A transient admission failure

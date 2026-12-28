@@ -20,7 +20,7 @@ use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::task::{Context, Poll};
 
-const SLOTS: usize = 8;
+pub(super) const SLOTS: usize = 8;
 const CONTROL: usize = SLOTS * FRAME_SIZE;
 const SIZE: usize = CONTROL + 1;
 // The token, one window each of data and credits, FIN and DRAINED.

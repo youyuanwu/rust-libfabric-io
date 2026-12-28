@@ -21,11 +21,13 @@ mod stream;
 mod threading;
 
 pub use completion::{AsyncEndpoint, CompletionDriver, Received, Submitted, TrySubmitError};
-pub use endpoint::{Endpoint, Listener};
+pub use endpoint::{Endpoint, Listener, QueueDepths};
 pub use error::{Error, Result};
 pub use fabric::{Domain, Fabric, FabricInfo};
 pub use queue::{CqData, ReceiveInfo};
 pub use rma::{ExportedRegion, RemoteAccess, RemoteRegion};
-pub use stream::{ByteStream, READ_RING_WINDOW, StreamDriver};
+pub use stream::{
+    ByteStream, PoolConfig, READ_RING_WINDOW, Role as StreamRole, SendRecvConfig, StreamDriver,
+};
 pub use stream::{ByteStream as SendRecvStream, StreamDriver as SendRecvDriver};
 pub use threading::{Local, Shared, Threading};

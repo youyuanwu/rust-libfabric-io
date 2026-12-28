@@ -18,13 +18,14 @@ mod message;
 mod read;
 use driver::Protocol;
 pub use driver::StreamDriver;
+pub use message::{PoolConfig, SendRecvConfig};
 pub use read::READ_RING_WINDOW;
 
 pub(crate) const FRAME_SIZE: usize = 64 * 1024;
-const WINDOW: usize = 8;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Role {
+/// Determines the receive headroom for a stream connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
     Connector,
     Acceptor,
 }
@@ -54,7 +55,7 @@ struct State<M: Threading> {
 }
 
 enum Transport<M: Threading> {
-    Messages,
+    Messages(SendRecvConfig),
     Credit(credit::Ring),
     Read(Box<read::Ring<M>>),
 }
@@ -154,7 +155,7 @@ impl<M: Threading> ByteStream<M> {
                 let memory = match &self.0.transport {
                     Transport::Credit(ring) => &ring.memory,
                     Transport::Read(ring) => &ring.memory,
-                    Transport::Messages => unreachable!("slot belongs to a ring"),
+                    Transport::Messages(_) => unreachable!("slot belongs to a ring"),
                 };
                 if let Err(error) = memory.copy_into(offset + state.offset, dst) {
                     drop(state);
@@ -198,11 +199,15 @@ impl<M: Threading> ByteStream<M> {
         let Some(buf) = state.output.as_mut().filter(|buf| buf.len() == 0) else {
             return Poll::Pending;
         };
+        let limit = match &self.0.transport {
+            Transport::Messages(config) => config.send.buffer_size,
+            _ => FRAME_SIZE,
+        };
         let n = slices
             .iter()
             .map(|s| s.len())
             .fold(0, usize::saturating_add)
-            .min(FRAME_SIZE);
+            .min(limit);
         buf.gather(slices, n);
         drop(state);
         self.0.progress.wake();

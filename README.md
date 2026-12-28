@@ -177,13 +177,25 @@ can send immediately even if the local driver has not yet been polled.
 
 | Progress | Connector | Acceptor |
 |---|---|---|
-| `driver.run()` | `fabric.connect_stream::<Local>(timeout)?` | `listener.accept_stream::<Local>(timeout)?` |
-| `driver.run_tokio()` | `fabric.connect_stream_fd::<Shared>(timeout)?` | `listener.accept_stream_fd::<Shared>(timeout)?` |
+| `driver.run()` | `fabric.connect_stream::<Local>(timeout, config)?` | `listener.accept_stream::<Local>(timeout, config)?` |
+| `driver.run_tokio()` | `fabric.connect_stream_fd::<Shared>(timeout, config)?` | `listener.accept_stream_fd::<Shared>(timeout, config)?` |
 
 Both modes support `Local` and `Shared`. Setup remains synchronous. The
 constructors return an error if the initial window cannot be posted.
 **API change:** select SEND/RECV when connecting or accepting, not by
-converting an already established endpoint. The wire protocol is unchanged.
+converting an already established endpoint. Pass a `SendRecvConfig` to
+each constructor. The wire protocol is unchanged.
+
+`SendRecvConfig::default()` uses one send and eight base receive slots.
+`SendRecvConfig::for_depth(n)?` uses `n + 1` send and `max(8, 2*n)` base
+receive slots. Both add three receives on the connector and two on the
+acceptor. Use `config.queue_depths(StreamRole::Connector)?` or
+`StreamRole::Acceptor` to budget the actual queues. The provider must
+support each requested depth; neither direction is silently capped.
+
+Each pool's `buffer_size` defaults to 64 KiB. For small records, set
+`config.send.buffer_size` and `config.recv.buffer_size` to smaller positive
+sizes. Every send must fit the peer's receive buffer; sizes are not negotiated.
 
 Streams require ordered SENDs, support for 64 KiB messages and no published
 regions. Setup returns a `ByteStream` and a `StreamDriver` (also available under the
@@ -205,12 +217,13 @@ For example, with `connect_stream_fd` and Tokio's `io-util`,
 `macros` and `time` features:
 
 ```rust
-use libfabric_io::{Fabric, Local};
+use libfabric_io::{Fabric, Local, SendRecvConfig};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn request(fabric: &Fabric) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let (mut stream, driver) = fabric.connect_stream_fd::<Local>(Duration::from_secs(5))?;
+    let config = SendRecvConfig::for_depth(4)?;
+    let (mut stream, driver) = fabric.connect_stream_fd::<Local>(Duration::from_secs(5), config)?;
     let io = async move {
         stream.write_all(b"hello").await?;
         stream.shutdown().await?;
@@ -227,9 +240,7 @@ async fn request(fabric: &Fabric) -> Result<Vec<u8>, Box<dyn std::error::Error>>
 ```
 
 The server can read until EOF before writing its reply. Use `driver.run()`
-for runtime-independent busy polling. Both modes use up to eight 64 KiB
-slots per direction (1 MiB total at full depth), capped by the endpoint's
-queue depth. The driver reposts each receive slot
+for runtime-independent busy polling. The driver reposts each receive slot
 only after the application consumes or discards its last byte. It accepts
 one queued message at a time and can pipeline sends in the remaining slots.
 Writes may accept a prefix;
@@ -387,7 +398,7 @@ still builds without Tokio when used independently.
 Select the byte protocol on both peers using the constructors above.
 Pass the resulting `(ByteStream, StreamDriver)` pair to `FabricStream::new`
 on the thread that owns the connection. For example, use
-`FabricStream::new(listener.accept_stream_fd(timeout)?)?` for SEND/RECV.
+`FabricStream::new(listener.accept_stream_fd(timeout, config)?)?` for SEND/RECV.
 The adapter no longer takes an endpoint and a separate protocol selector.
 Only the returned `FabricStream` can move between threads. Drive the
 `FabricDriver` on its owner thread with `run()` (busy) or `run_tokio()`

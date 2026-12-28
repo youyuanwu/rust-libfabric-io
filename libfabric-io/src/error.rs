@@ -23,6 +23,13 @@ pub enum Error {
     Timeout(&'static str),
     #[error("invalid argument: {0}")]
     InvalidArgument(&'static str),
+    #[error(
+        "insufficient provider queue capacity: requested {requested:?}, available {available:?}"
+    )]
+    QueueCapacity {
+        requested: crate::QueueDepths,
+        available: crate::QueueDepths,
+    },
     #[error("unsupported provider requirements: {0}")]
     Unsupported(&'static str),
     #[error("unexpected libfabric response: {0}")]

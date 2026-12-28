@@ -2,7 +2,7 @@ use futures_util::FutureExt;
 use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 use libfabric_io::{
     ByteStream, Endpoint, Error, Fabric, FabricInfo, Listener, Local, RemoteAccess, RemoteRegion,
-    Shared, StreamDriver, Threading,
+    SendRecvConfig, Shared, StreamDriver, Threading,
 };
 use std::ffi::CStr;
 use std::io::{ErrorKind, IoSlice};
@@ -31,17 +31,17 @@ fn message_pair<C: Threading, S: Threading>(
         false,
         async move |fabric| {
             let pair = if fd {
-                fabric.connect_stream_fd(WAIT)?
+                fabric.connect_stream_fd(WAIT, SendRecvConfig::for_depth(4)?)?
             } else {
-                fabric.connect_stream(WAIT)?
+                fabric.connect_stream(WAIT, SendRecvConfig::default())?
             };
             client(pair).await
         },
         async move |mut listener| {
             let pair = if fd {
-                listener.accept_stream_fd(WAIT)?
+                listener.accept_stream_fd(WAIT, SendRecvConfig::for_depth(4)?)?
             } else {
-                listener.accept_stream(WAIT)?
+                listener.accept_stream(WAIT, SendRecvConfig::default())?
             };
             server(pair).await
         },
@@ -221,9 +221,9 @@ fn connection_addresses_require_the_matching_driver() -> Result {
             .find(|info| info.provider_name() == c"tcp")
             .unwrap()
             .open()?
-            .connect_stream::<Shared>(WAIT)
+            .connect_stream::<Shared>(WAIT, SendRecvConfig::default())
     });
-    let (server, accept) = listener.accept_stream::<Shared>(WAIT)?;
+    let (server, accept) = listener.accept_stream::<Shared>(WAIT, SendRecvConfig::default())?;
     let (client, connect) = peer.join().unwrap()?;
     let (local, remote) = accept.connection_addrs(&server)?;
     assert_eq!(local, addr);
@@ -254,7 +254,8 @@ fn preposted_accept_interoperates_with_plain_sends() -> Result {
             Ok(())
         },
         async |mut listener| {
-            let (mut stream, driver) = listener.accept_stream::<Local>(WAIT)?;
+            let (mut stream, driver) =
+                listener.accept_stream::<Local>(WAIT, SendRecvConfig::default())?;
             let exchange = async {
                 let mut request = Vec::new();
                 stream.read_to_end(&mut request).await?;
@@ -283,7 +284,7 @@ fn verbs_message_window_is_posted_before_the_first_completion() -> Result {
         false,
         async move |(mut stream, driver)| {
             let send = async move {
-                for i in 1..=8 {
+                for i in 1..=10 {
                     stream.write_all(&vec![i; i as usize]).await?;
                 }
                 stream.flush().await?;
@@ -297,14 +298,14 @@ fn verbs_message_window_is_posted_before_the_first_completion() -> Result {
         },
         async move |(mut stream, driver)| {
             // Without a full preposted window the RC sender stalls on RNR:
-            // no receive processing is allowed until all eight SENDs complete.
+            // no receive processing is allowed until all ten SENDs complete.
             burst.recv_timeout(WAIT)?;
             let read = async move {
                 let mut bytes = Vec::new();
                 stream.read_to_end(&mut bytes).await?;
                 assert_eq!(
                     bytes,
-                    (1..=8)
+                    (1..=10)
                         .flat_map(|i| vec![i; i as usize])
                         .collect::<Vec<_>>()
                 );
@@ -818,7 +819,8 @@ fn disconnect_without_fin_is_not_eof() -> Result {
             Ok(())
         },
         async |mut listener| {
-            let (mut stream, driver) = listener.accept_stream::<Local>(WAIT)?;
+            let (mut stream, driver) =
+                listener.accept_stream::<Local>(WAIT, SendRecvConfig::default())?;
             let mut buf = [0; 1];
             let (read, progress) = tokio::join!(stream.read(&mut buf), driver.run());
             assert!(progress.is_err());
@@ -870,7 +872,8 @@ fn parked_fd_driver_observes_disconnect_without_fin() -> Result {
                 Ok(())
             },
             async move |mut listener| {
-                let (mut stream, driver) = listener.accept_stream_fd::<Local>(WAIT)?;
+                let (mut stream, driver) =
+                    listener.accept_stream_fd::<Local>(WAIT, SendRecvConfig::default())?;
                 let mut progress = std::pin::pin!(driver.run_tokio());
                 // Arm the wait FDs before disconnecting the peer.
                 assert!(progress.as_mut().now_or_never().is_none());

@@ -1,5 +1,7 @@
 use http::uri::PathAndQuery;
-use libfabric_io::{ByteStream, Fabric, FabricInfo, Listener, Shared, StreamDriver};
+use libfabric_io::{
+    ByteStream, Fabric, FabricInfo, Listener, SendRecvConfig, Shared, StreamDriver,
+};
 use libfabric_io_tonic::{FabricConnectInfo, FabricConnector, FabricStream, incoming};
 use std::convert::Infallible;
 use std::ffi::CStr;
@@ -204,8 +206,8 @@ fn tcp_messages_busy() -> TestResult {
         c"tcp",
         false,
         false,
-        |f| local(f.connect_stream(WAIT)?, false),
-        |l| local(l.accept_stream(WAIT)?, false),
+        |f| local(f.connect_stream(WAIT, SendRecvConfig::default())?, false),
+        |l| local(l.accept_stream(WAIT, SendRecvConfig::default())?, false),
     )
 }
 
@@ -237,8 +239,13 @@ fn shared_direct_grpc() -> TestResult {
         c"tcp",
         false,
         true,
-        |f| shared(f.connect_stream(WAIT)?, false),
-        |l| shared(l.accept_stream(WAIT)?, false),
+        |f| {
+            shared(
+                f.connect_stream(WAIT, SendRecvConfig::for_depth(4)?)?,
+                false,
+            )
+        },
+        |l| shared(l.accept_stream(WAIT, SendRecvConfig::for_depth(4)?)?, false),
     )?;
     exercise(
         c"tcp",
@@ -276,7 +283,8 @@ async fn dropped_driver_fails_queued_io_instead_of_signalling_fin() -> TestResul
         wait.recv_timeout(WAIT)?;
         Ok(())
     });
-    let (mut stream, driver) = FabricStream::new(listener.accept_stream(WAIT)?)?;
+    let (mut stream, driver) =
+        FabricStream::new(listener.accept_stream(WAIT, SendRecvConfig::default())?)?;
     stream.write_all(&vec![1; 64 * 1024]).await?;
     assert!(
         timeout(Duration::from_millis(10), stream.write(&[2]))

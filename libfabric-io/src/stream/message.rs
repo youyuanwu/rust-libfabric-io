@@ -1,10 +1,10 @@
 //! Plain SEND/RECV payloads, directional FIN and the acceptor's DRAINED reply.
 
-use super::{ByteStream, Frame, Protocol, Role, StreamDriver};
+use super::{ByteStream, FRAME_SIZE, Frame, Protocol, Role, StreamDriver};
 use crate::completion::Slot;
-use crate::endpoint::Operation;
+use crate::endpoint::{Operation, QueueRequest};
 use crate::threading::Access;
-use crate::{Endpoint, Error, Fabric, Listener, Result, Threading};
+use crate::{Error, Fabric, Listener, QueueDepths, Result, Threading};
 use futures_util::future::try_join;
 use libfabric_io_sys::{FI_WAIT_FD, FI_WAIT_UNSPEC};
 use std::collections::VecDeque;
@@ -14,24 +14,102 @@ use std::time::Duration;
 
 const DRAINED: u8 = 2;
 
+/// One direction of a SEND/RECV stream, excluding receive headroom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolConfig {
+    /// Bytes per slot (1 to 65,536). Each SEND must fit the peer's receive slot.
+    pub buffer_size: usize,
+    pub buffer_count: usize,
+}
+
+/// Local SEND/RECV pools. Neither sizes nor counts are negotiated on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SendRecvConfig {
+    pub send: PoolConfig,
+    pub recv: PoolConfig,
+}
+
+impl Default for SendRecvConfig {
+    fn default() -> Self {
+        Self {
+            send: PoolConfig {
+                buffer_size: FRAME_SIZE,
+                buffer_count: 1,
+            },
+            recv: PoolConfig {
+                buffer_size: FRAME_SIZE,
+                buffer_count: 8,
+            },
+        }
+    }
+}
+
+impl SendRecvConfig {
+    /// Size for a request pipeline, with one spare send and two receive windows.
+    pub fn for_depth(depth: usize) -> Result<Self> {
+        if !(1..=(i32::MAX as usize - 3) / 2).contains(&depth) {
+            return Err(Error::InvalidArgument("invalid stream pipeline depth"));
+        }
+        let mut config = Self::default();
+        config.send.buffer_count = depth + 1;
+        config.recv.buffer_count = (2 * depth).max(8);
+        Ok(config)
+    }
+
+    /// Include one delayed repost, FIN and (on the connector) DRAINED.
+    pub fn queue_depths(self, role: Role) -> Result<QueueDepths> {
+        for pool in [self.send, self.recv] {
+            if !(1..=FRAME_SIZE).contains(&pool.buffer_size)
+                || !(1..=i32::MAX as usize).contains(&pool.buffer_count)
+            {
+                return Err(Error::InvalidArgument(
+                    "invalid SEND/RECV buffer size or count",
+                ));
+            }
+        }
+        let extra = match role {
+            Role::Connector => 3,
+            Role::Acceptor => 2,
+        };
+        let recv = self.recv.buffer_count + extra;
+        if recv > i32::MAX as usize {
+            return Err(Error::InvalidArgument("stream receive depth overflow"));
+        }
+        Ok(QueueDepths {
+            send: self.send.buffer_count,
+            recv,
+        })
+    }
+}
+
 impl Fabric {
     /// Connect a SEND/RECV stream with its receive window posted before `fi_connect`.
     pub fn connect_stream<M: Threading>(
         &self,
         timeout: Duration,
+        config: SendRecvConfig,
     ) -> Result<(ByteStream<M>, StreamDriver<M>)> {
-        let (ep, connect) =
-            self.prepare_connect(timeout, FI_WAIT_UNSPEC, Endpoint::DEFAULT_DEPTH)?;
-        ep.message_stream(connect)
+        self.connect_messages(timeout, config, FI_WAIT_UNSPEC)
     }
 
     /// Like [`Self::connect_stream`], with waitable completion and event FDs.
     pub fn connect_stream_fd<M: Threading>(
         &self,
         timeout: Duration,
+        config: SendRecvConfig,
     ) -> Result<(ByteStream<M>, StreamDriver<M>)> {
-        let (ep, connect) = self.prepare_connect(timeout, FI_WAIT_FD, Endpoint::DEFAULT_DEPTH)?;
-        ep.message_stream(connect)
+        self.connect_messages(timeout, config, FI_WAIT_FD)
+    }
+
+    fn connect_messages<M: Threading>(
+        &self,
+        timeout: Duration,
+        config: SendRecvConfig,
+        wait: libfabric_io_sys::fi_wait_obj,
+    ) -> Result<(ByteStream<M>, StreamDriver<M>)> {
+        let queues = QueueRequest::Exact(config.queue_depths(Role::Connector)?);
+        let (ep, connect) = self.prepare_connect(timeout, wait, queues)?;
+        ep.message_stream(config, connect)
     }
 }
 
@@ -40,18 +118,29 @@ impl Listener {
     pub fn accept_stream<M: Threading>(
         &mut self,
         timeout: Duration,
+        config: SendRecvConfig,
     ) -> Result<(ByteStream<M>, StreamDriver<M>)> {
-        let (ep, accept) = self.prepare_accept(timeout, FI_WAIT_UNSPEC, Endpoint::DEFAULT_DEPTH)?;
-        ep.message_stream(accept)
+        self.accept_messages(timeout, config, FI_WAIT_UNSPEC)
     }
 
     /// Like [`Self::accept_stream`], with waitable completion and event FDs.
     pub fn accept_stream_fd<M: Threading>(
         &mut self,
         timeout: Duration,
+        config: SendRecvConfig,
     ) -> Result<(ByteStream<M>, StreamDriver<M>)> {
-        let (ep, accept) = self.prepare_accept(timeout, FI_WAIT_FD, Endpoint::DEFAULT_DEPTH)?;
-        ep.message_stream(accept)
+        self.accept_messages(timeout, config, FI_WAIT_FD)
+    }
+
+    fn accept_messages<M: Threading>(
+        &mut self,
+        timeout: Duration,
+        config: SendRecvConfig,
+        wait: libfabric_io_sys::fi_wait_obj,
+    ) -> Result<(ByteStream<M>, StreamDriver<M>)> {
+        let queues = QueueRequest::Exact(config.queue_depths(Role::Acceptor)?);
+        let (ep, accept) = self.prepare_accept(timeout, wait, queues)?;
+        ep.message_stream(config, accept)
     }
 }
 
