@@ -697,11 +697,6 @@ pub(crate) enum Operation {
 }
 
 impl Operation {
-    pub(crate) fn padding(remote: RemoteRegion, offset: usize) -> Result<Self> {
-        // The zero-byte WRITE still needs a valid in-region start address.
-        Self::write(remote, offset, 1, Some((offset as u64) << 16))
-    }
-
     pub(crate) fn read(remote: RemoteRegion, offset: usize, len: usize) -> Result<Self> {
         Ok(Self::Read {
             addr: remote.checked_addr(offset, len, RemoteAccess::Read)?,

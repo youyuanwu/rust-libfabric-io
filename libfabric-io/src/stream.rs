@@ -21,7 +21,6 @@ mod read;
 pub use read::READ_RING_WINDOW;
 
 pub(crate) const FRAME_SIZE: usize = 64 * 1024;
-pub(crate) const READ_WRITE_SIZE: usize = 4096;
 const WINDOW: usize = 8;
 const DRAINED: u8 = 2;
 

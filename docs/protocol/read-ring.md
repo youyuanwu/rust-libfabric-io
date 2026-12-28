@@ -1,6 +1,10 @@
 # Libfabric read ring (LFR2)
 
-[Protocol index](README.md) | [Stream and codec](../../libfabric-io/src/stream/read.rs) |
+[Protocol index](README.md) | [Setup and shutdown](../../libfabric-io/src/stream/read.rs) |
+[Wire codec](../../libfabric-io/src/stream/read/wire.rs) |
+[Sender](../../libfabric-io/src/stream/read/sender.rs) |
+[Window accounting](../../libfabric-io/src/stream/read/window.rs) |
+[Receiver](../../libfabric-io/src/stream/read/receive.rs) |
 [Control memory](../../libfabric-io/src/rma.rs) |
 [Peer tests](../../libfabric-io/tests/stream.rs)
 

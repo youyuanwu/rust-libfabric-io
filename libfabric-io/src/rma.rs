@@ -254,13 +254,20 @@ unsafe impl Send for RingControl {}
 unsafe impl Sync for RingControl {}
 
 impl RingControl {
+    pub(crate) const HEAD_WORD: usize = 0;
+    pub(crate) const REPOST_WORD: usize = 1;
+    const READY_WORD: usize = 2;
+    pub(crate) const READY_OFFSET: usize = Self::READY_WORD * size_of::<u32>();
+    pub(crate) const SIZE: usize = Self::READY_OFFSET + size_of::<u32>();
+    pub(crate) const READY: u32 = u32::MAX;
+
     pub(crate) fn publish(ep: &mut Endpoint) -> Result<Self> {
         if ep.protocol != FI_PROTO_RDMA_CM_IB_RC || !ep.domain().virtual_addresses() {
             return Err(Error::Unsupported(
                 "live control words require RDMA CM InfiniBand RC",
             ));
         }
-        let mut bytes = vec![0u8; 12];
+        let mut bytes = vec![0u8; Self::SIZE];
         let base = bytes.as_mut_ptr().cast::<u32>();
         if !base.cast::<AtomicU32>().is_aligned() {
             return Err(Error::Unsupported("unaligned control words"));
@@ -274,19 +281,19 @@ impl RingControl {
     }
 
     pub(crate) fn publish_head(&self, head: u32) {
-        self.store(0, head);
+        self.store(Self::HEAD_WORD, head);
     }
 
     pub(crate) fn publish_reposts(&self, count: u32) {
-        self.store(1, count);
+        self.store(Self::REPOST_WORD, count);
     }
 
     pub(crate) fn ready(&self) {
-        self.store(2, u32::MAX);
+        self.store(Self::READY_WORD, Self::READY);
     }
 
     fn store(&self, index: usize, value: u32) {
-        assert!(index < 3);
+        assert!(index <= Self::READY_WORD);
         // SAFETY: as for RingMemory, the private grant pins the allocation
         // even after retirement. No local non-atomic access overlaps a store.
         unsafe { AtomicU32::from_ptr(self.base.add(index)) }.store(value, Ordering::Release);
