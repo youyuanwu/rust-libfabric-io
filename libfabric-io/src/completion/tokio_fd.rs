@@ -6,6 +6,24 @@ use crate::{Error, Result};
 use libfabric_io_sys::*;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use tokio::io::unix::AsyncFd;
+use tokio::sync::Semaphore;
+
+impl CompletionDriver<crate::Shared> {
+    pub(crate) async fn close_blocking(self) -> Result<()> {
+        // A cohort can disconnect at once. Bound blocking jobs independently
+        // of the number of endpoints, including after the waiter is cancelled.
+        static RETIREMENTS: Semaphore = Semaphore::const_new(4);
+        let permit = RETIREMENTS
+            .acquire()
+            .await
+            .expect("private semaphore stays open");
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            self.close()
+        })
+        .await?
+    }
+}
 
 fn register<T>(queue: &Fid<T>) -> Result<AsyncFd<OwnedFd>> {
     let mut kind = FI_WAIT_UNSPEC;
@@ -33,8 +51,22 @@ fn register<T>(queue: &Fid<T>) -> Result<AsyncFd<OwnedFd>> {
 
 impl<M: crate::Threading> CompletionDriver<M> {
     /// Park on provider wait FDs in an I/O-enabled Tokio runtime.
+    /// Shared drivers await endpoint retirement on the blocking pool.
     /// Returns an error if a required queue cannot expose an FD.
     pub async fn run_tokio(self) -> Result<()> {
+        let result = self.progress_tokio().await;
+        self.finish_tokio(result).await
+    }
+
+    pub(crate) async fn finish_tokio(self, result: Result<()>) -> Result<()> {
+        let retired = M::retire_tokio(self).await;
+        if let (Err(_), Err(error)) = (&result, &retired) {
+            tracing::error!(%error, "endpoint retirement failed after driver error");
+        }
+        result.and(retired)
+    }
+
+    pub(crate) async fn progress_tokio(&self) -> Result<()> {
         let (cq, eq) = {
             let guard = self.0.state.access();
             let Some(state) = guard.as_ref() else {

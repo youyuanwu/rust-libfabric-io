@@ -18,6 +18,7 @@ use std::task::{Context, Poll};
 
 mod credit;
 mod read;
+pub use read::READ_RING_WINDOW;
 
 pub(crate) const FRAME_SIZE: usize = 64 * 1024;
 pub(crate) const READ_WRITE_SIZE: usize = 4096;
@@ -134,11 +135,14 @@ impl Endpoint {
         self.stream(|ep| credit::Ring::new(ep).map(Transport::Credit))
     }
 
-    /// Pipeline WRITEs while sampling the peer's consumed head with one READ.
-    /// Requires coherent RDMA CM InfiniBand RC, untorn aligned four-byte
-    /// remote reads and matching native byte order. TCP is not supported.
+    /// Pipeline WRITEs while sampling the peer's consumed head and reposts.
+    /// Requires coherent RDMA CM InfiniBand RC, untorn aligned words within
+    /// eight-byte remote reads and matching native byte order. TCP is not supported.
+    /// Established endpoints advertise 43 LFR2 notification slots to fit their CQ.
+    /// Prefer [`crate::Fabric::connect_read_ring`] and [`crate::Listener::accept_read_ring`]
+    /// when possible: an already connected endpoint cannot prepost the setup receive.
     pub fn into_read_ring(self) -> Result<(ByteStream, StreamDriver)> {
-        self.stream(|ep| Ok(Transport::Read(Box::new(read::Ring::new(ep)?))))
+        self.read_ring(read::ESTABLISHED_WINDOW)
     }
 
     /// Like [`Self::into_stream`], with a movable stream and driver.
@@ -159,7 +163,11 @@ impl Endpoint {
     pub fn into_shared_read_ring(
         self,
     ) -> Result<(ByteStream<crate::Shared>, StreamDriver<crate::Shared>)> {
-        self.stream(|ep| Ok(Transport::Read(Box::new(read::Ring::new(ep)?))))
+        self.read_ring(read::ESTABLISHED_WINDOW)
+    }
+
+    fn read_ring<M: Threading>(self, window: u16) -> Result<(ByteStream<M>, StreamDriver<M>)> {
+        self.stream(|ep| Ok(Transport::Read(Box::new(read::Ring::new(ep, window)?))))
     }
 
     fn stream<M: Threading>(
@@ -178,7 +186,7 @@ impl Endpoint {
         let depth = match transport {
             Transport::Messages => WINDOW.min(self.max_async_depth()),
             Transport::Credit(_) => credit::DEPTH,
-            Transport::Read(_) => read::DEPTH,
+            Transport::Read(ref ring) => ring.depth(),
         };
         let (endpoint, completions) = self.into_mode::<M>(depth)?;
         let mut state = State::<M>::default();
@@ -226,37 +234,54 @@ impl Endpoint {
 impl<M: Threading> StreamDriver<M> {
     /// Run with runtime-independent busy polling.
     pub async fn run(self) -> Result<()> {
-        self.protocol.drive(self.completions.run()).await
+        let result = self.protocol.drive(self.completions.run()).await;
+        self.protocol.finish(result)
     }
 
     /// Park on Tokio wait descriptors from `connect_fd` or `accept_fd`.
+    /// Shared drivers await blocking retirement even on a protocol error.
     #[cfg(feature = "tokio")]
     pub async fn run_tokio(self) -> Result<()> {
-        self.protocol.drive(self.completions.run_tokio()).await
+        let result = self.protocol.drive(self.completions.progress_tokio()).await;
+        self.protocol
+            .finish(self.completions.finish_tokio(result).await)
     }
 }
 
 impl<M: Threading> Protocol<M> {
-    async fn drive(mut self, completions: impl Future<Output = Result<()>>) -> Result<()> {
-        let result = {
-            let mut work = pin!(try_join(completions, self.exchange()));
-            poll_fn(|cx| {
-                // The two protocol loops share this task; application I/O wakes it directly.
-                self.shared.progress.register(cx.waker());
-                if self.shared.state.access().failure.is_some() {
-                    let error = self
-                        .shared
-                        .state
-                        .access()
-                        .post_error
-                        .take()
-                        .unwrap_or(Error::Closed);
-                    return Poll::Ready(Err(error));
-                }
-                work.as_mut().poll(cx)
-            })
-            .await
-        };
+    async fn drive(&self, completions: impl Future<Output = Result<()>>) -> Result<()> {
+        let mut completions = pin!(completions);
+        let mut exchange = pin!(self.exchange());
+        let mut exchanged = false;
+        poll_fn(|cx| {
+            // The two protocol loops share this task; application I/O wakes it directly.
+            self.shared.progress.register(cx.waker());
+            if self.shared.state.access().failure.is_some() {
+                let error = self
+                    .shared
+                    .state
+                    .access()
+                    .post_error
+                    .take()
+                    .unwrap_or(Error::Closed);
+                return Poll::Ready(Err(error));
+            }
+            let progress = completions.as_mut().poll(cx)?;
+            if !exchanged {
+                exchanged = exchange.as_mut().poll(cx)?.is_ready();
+            }
+            // Collect the last CQ sweep before reporting premature disconnect.
+            // Once polling stops, a pending exchange cannot wait for more I/O.
+            match progress {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(()) if exchanged => Poll::Ready(Ok(())),
+                Poll::Ready(()) => Poll::Ready(Err(Error::Closed)),
+            }
+        })
+        .await
+    }
+
+    fn finish(mut self, result: Result<()>) -> Result<()> {
         self.finished = true;
         self.shared.progress.take();
         if let Err(error) = result {

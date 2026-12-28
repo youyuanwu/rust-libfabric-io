@@ -21,18 +21,35 @@ pub trait Storage {
     const SHARED: bool;
     type Ptr<T>: From<T> + Clone + Deref<Target = T> + Unpin;
     type Lock<T>: From<T> + Access<T>;
+
+    #[cfg(feature = "tokio")]
+    fn retire_tokio(
+        driver: crate::CompletionDriver<Self>,
+    ) -> impl Future<Output = crate::Result<()>>
+    where
+        Self: Threading;
 }
 
 impl Storage for Local {
     const SHARED: bool = false;
     type Ptr<T> = Rc<T>;
     type Lock<T> = RefCell<T>;
+
+    #[cfg(feature = "tokio")]
+    async fn retire_tokio(driver: crate::CompletionDriver<Self>) -> crate::Result<()> {
+        driver.close()
+    }
 }
 
 impl Storage for Shared {
     const SHARED: bool = true;
     type Ptr<T> = Arc<T>;
     type Lock<T> = Mutex<T>;
+
+    #[cfg(feature = "tokio")]
+    async fn retire_tokio(driver: crate::CompletionDriver<Self>) -> crate::Result<()> {
+        driver.close_blocking().await
+    }
 }
 
 pub trait Access<T> {

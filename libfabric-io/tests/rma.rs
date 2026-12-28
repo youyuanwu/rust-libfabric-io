@@ -158,6 +158,50 @@ async fn shared_retirement_returns_previously_published_storage() -> Result<()> 
 }
 
 #[cfg(feature = "tokio")]
+#[test]
+fn shared_fd_retirement_survives_cancelling_the_waiter() -> Result<()> {
+    use futures_util::FutureExt;
+
+    let mut listener = listen()?;
+    let addr = listener.local_addr()?;
+    let client = std::thread::spawn(move || {
+        FabricInfo::for_connect_rma(addr)?
+            .into_iter()
+            .find(|info| info.provider_name() == c"tcp")
+            .unwrap()
+            .open()?
+            .connect(WAIT)?
+            .into_shared(1)
+    });
+    let mut target = listener.accept_fd(WAIT)?;
+    let _peer = client.join().unwrap()?;
+    let mut grant = target.export(vec![7; 4], RemoteAccess::Write)?;
+    let (handle, driver) = target.into_shared(1)?;
+    drop(handle);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            // Queue retirement behind a known blocker. Cancelling the driver
+            // waiter must neither reclaim the grant early nor lose cleanup.
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = futures_channel::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(WAIT).unwrap();
+            });
+            ready.await.unwrap();
+            assert!(driver.run_tokio().now_or_never().is_none());
+            assert!(matches!(grant.try_reclaim(), Err(Error::StillPublished)));
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+        });
+    assert_eq!(grant.try_reclaim()?, [7; 4]);
+    Ok(())
+}
+
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn idle_fd_target_progresses_remote_requests() -> Result<()> {
     idle_target(Listener::accept_fd, CompletionDriver::run_tokio).await

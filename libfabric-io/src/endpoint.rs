@@ -34,7 +34,7 @@ impl Fabric {
         if !self.info.is_rdm() {
             return Err(Error::InvalidArgument("bind_rdm requires RDM discovery"));
         }
-        let endpoint = Endpoint::open(self, &self.info.raw, wait)?;
+        let endpoint = Endpoint::open(self, &self.info.raw, wait, Endpoint::DEFAULT_DEPTH)?;
         endpoint.enable()?;
         Ok(endpoint)
     }
@@ -62,23 +62,30 @@ impl Fabric {
     }
 
     pub fn connect(&self, timeout: Duration) -> Result<Endpoint> {
-        self.connect_with_wait(timeout, FI_WAIT_UNSPEC)
+        self.connect_with_wait(timeout, FI_WAIT_UNSPEC, Endpoint::DEFAULT_DEPTH, |_| Ok(()))
     }
 
     /// Request file-descriptor waits for both queues, for use with `run_tokio`.
     pub fn connect_fd(&self, timeout: Duration) -> Result<Endpoint> {
-        self.connect_with_wait(timeout, FI_WAIT_FD)
+        self.connect_with_wait(timeout, FI_WAIT_FD, Endpoint::DEFAULT_DEPTH, |_| Ok(()))
     }
 
-    fn connect_with_wait(&self, timeout: Duration, wait: fi_wait_obj) -> Result<Endpoint> {
+    pub(crate) fn connect_with_wait(
+        &self,
+        timeout: Duration,
+        wait: fi_wait_obj,
+        depth: usize,
+        prepare: impl FnOnce(&mut Endpoint) -> Result<()>,
+    ) -> Result<Endpoint> {
         let timeout = milliseconds(timeout)?;
         let info = &self.info.raw;
         let dest = unsafe { (*info.0.as_ptr()).dest_addr };
         if self.info.source || dest.is_null() {
             return Err(Error::InvalidArgument("connect requires a remote address"));
         }
-        let endpoint = Endpoint::open(self, info, wait)?;
+        let mut endpoint = Endpoint::open(self, info, wait, depth)?;
         endpoint.enable()?;
+        prepare(&mut endpoint)?;
         unsafe {
             check(
                 "fi_connect",
@@ -121,20 +128,26 @@ impl Listener {
 
     /// Wait for a request and then for connection establishment, each up to `timeout`.
     pub fn accept(&mut self, timeout: Duration) -> Result<Endpoint> {
-        self.accept_with_wait(timeout, FI_WAIT_UNSPEC)
+        self.accept_with_wait(timeout, FI_WAIT_UNSPEC, Endpoint::DEFAULT_DEPTH, |_| Ok(()))
     }
 
     /// Accept with file-descriptor waits for both queues, for use with `run_tokio`.
     pub fn accept_fd(&mut self, timeout: Duration) -> Result<Endpoint> {
-        self.accept_with_wait(timeout, FI_WAIT_FD)
+        self.accept_with_wait(timeout, FI_WAIT_FD, Endpoint::DEFAULT_DEPTH, |_| Ok(()))
     }
 
-    fn accept_with_wait(&mut self, timeout: Duration, wait: fi_wait_obj) -> Result<Endpoint> {
+    pub(crate) fn accept_with_wait(
+        &mut self,
+        timeout: Duration,
+        wait: fi_wait_obj,
+        depth: usize,
+        prepare: impl FnOnce(&mut Endpoint) -> Result<()>,
+    ) -> Result<Endpoint> {
         let timeout = milliseconds(timeout)?;
         let event = self.events.wait_event(FI_CONNREQ, timeout)?;
         let info =
             Info(NonNull::new(event.info).ok_or(Error::Unexpected("missing connection info"))?);
-        let endpoint = match Endpoint::open(&self.fabric, &info, wait) {
+        let mut endpoint = match Endpoint::open(&self.fabric, &info, wait, depth) {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let ret = unsafe { fi_reject(self.pep.ptr(), (*event.info).handle, null(), 0) };
@@ -147,6 +160,7 @@ impl Listener {
         // fi_endpoint has consumed the request. Later failures close the endpoint
         // rather than passing the same request handle to fi_reject.
         endpoint.enable()?;
+        prepare(&mut endpoint)?;
         unsafe { check("fi_accept", fi_accept(endpoint.ep()?.ptr(), null(), 0))? };
         endpoint.wait_connected(timeout)?;
         Ok(endpoint)
@@ -212,7 +226,34 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    fn open(fabric: &Fabric, info: &Info, wait: fi_wait_obj) -> Result<Self> {
+    const DEFAULT_DEPTH: usize = 128;
+    pub(crate) const INITIAL_RECV_ID: usize = 1;
+
+    pub(crate) fn prepost_recv(&mut self, len: usize) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(Error::InvalidArgument("receive already posted"));
+        }
+        let mut buffer = Buffer::new(&self.domain, vec![0; len], FI_RECV)?;
+        // SAFETY: pending pins the buffer through CM failure/retirement.
+        // On success the registry adopts it before the first CQ poll.
+        unsafe {
+            buffer.post(
+                self.ep()?.ptr(),
+                Operation::Recv,
+                FI_ADDR_UNSPEC,
+                std::ptr::without_provenance_mut(Self::INITIAL_RECV_ID),
+                None,
+            )?;
+        }
+        self.pending = Some(buffer);
+        Ok(())
+    }
+
+    pub(crate) fn take_preposted_recv(&mut self) -> Option<Buffer> {
+        self.pending.take()
+    }
+
+    fn open(fabric: &Fabric, info: &Info, wait: fi_wait_obj, depth: usize) -> Result<Self> {
         let domain = fabric.domain_for(info)?;
         let binding = if fabric.info.is_rdm() {
             Binding::Datagram(AddressVector::open(&domain, fabric.info.address()?)?)
@@ -245,9 +286,9 @@ impl Endpoint {
             } else {
                 None
             };
-            // Bound the shared CQ reservation to 128 sends plus 128 receives.
+            // Reserve both directions on the combined CQ before enabling the endpoint.
             (
-                tx.size.min(rx.size).min(128),
+                tx.size.min(rx.size).min(depth),
                 attr.protocol,
                 stream_role,
                 ring_order(
@@ -533,6 +574,9 @@ impl Endpoint {
         op: Operation,
         timeout: Duration,
     ) -> Result<(Buffer, ReceiveInfo)> {
+        if self.pending.is_some() {
+            return Err(Error::InvalidArgument("unclaimed setup receive"));
+        }
         milliseconds(timeout)?;
         let ep = self.ep()?.ptr();
         let dest = op.validate(self)?;
@@ -727,6 +771,16 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.data.as_mut_ptr()
+    }
+
+    pub(crate) fn descriptor(&self) -> *mut c_void {
+        self.mr
+            .as_ref()
+            .map_or(null_mut(), |mr| unsafe { fi_mr_desc(mr.ptr()) })
+    }
+
     pub(crate) fn retain_storage(&mut self) {
         std::mem::forget(self.mr.take());
         std::mem::forget(std::mem::take(&mut self.data));
@@ -804,10 +858,7 @@ impl Buffer {
         let ptr = self.data.as_mut_ptr().cast();
         let len = write_len.unwrap_or(self.data.len());
         assert!(len <= self.data.len());
-        let desc = self
-            .mr
-            .as_ref()
-            .map_or(null_mut(), |mr| unsafe { fi_mr_desc(mr.ptr()) });
+        let desc = self.descriptor();
         unsafe {
             match op {
                 Operation::Atomic(atomic) => atomic.post(ep, &mut self.data, desc, context),

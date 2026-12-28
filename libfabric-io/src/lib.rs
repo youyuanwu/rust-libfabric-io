@@ -6,7 +6,8 @@
 //! Convert an [`Endpoint`] using [`Endpoint::into_local`] or [`Endpoint::into_shared`] and
 //! drive its [`CompletionDriver`] alongside the application.
 //! For ordered byte I/O, use [`Endpoint::into_stream`], [`Endpoint::into_credit_ring`]
-//! or [`Endpoint::into_read_ring`] and drive the returned [`StreamDriver`] instead.
+//! or the [`Fabric::connect_read_ring`] and [`Listener::accept_read_ring`] pair,
+//! and drive the returned [`StreamDriver`] instead.
 
 mod atomic;
 mod completion;
@@ -25,6 +26,6 @@ pub use error::{Error, Result};
 pub use fabric::{Domain, Fabric, FabricInfo};
 pub use queue::{CqData, ReceiveInfo};
 pub use rma::{ExportedRegion, RemoteAccess, RemoteRegion};
-pub use stream::{ByteStream, StreamDriver};
+pub use stream::{ByteStream, READ_RING_WINDOW, StreamDriver};
 pub use stream::{ByteStream as SendRecvStream, StreamDriver as SendRecvDriver};
 pub use threading::{Local, Shared, Threading};

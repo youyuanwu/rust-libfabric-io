@@ -8,6 +8,11 @@ reliable datagrams, RMA and 64-bit atomics over
 [libfabric-io-tonic](libfabric-io-tonic/) adapts the three byte streams
 for [tonic gRPC](#tonic-grpc).
 
+See the [stream protocol specifications](docs/protocol/README.md) for
+[SEND/RECV](docs/protocol/send-recv.md), [LFC1/LFC2 credit rings](docs/protocol/credit-ring.md)
+and [LFR2 read rings](docs/protocol/read-ring.md), including wire examples
+and shutdown sequences.
+
 ## Build and test
 
 Rustup and [CI](.github/workflows/ci.yml) use the version pinned in
@@ -118,7 +123,7 @@ posting, completion dispatch and retirement. Each CQ still has one polling
 owner. Tickets and drivers can move between workers, and the wire protocol
 does not depend on either peer's choice.
 
-No worker thread is started by the library. With Tokio, use
+The library does not start a dedicated progress thread. With Tokio, use
 `tokio::task::spawn_local(driver.run())` on a `LocalSet` for local mode or
 `tokio::spawn(driver.run())` for shared mode. Retain the join handle, drop
 all submission handles and tickets when done, and check the driver result.
@@ -147,6 +152,13 @@ async fn exchange(endpoint: Endpoint) -> Result<Vec<u8>> {
   provider's event and completion FDs. Once armed, it uses event readiness
   rather than probing the connection manager after every CQ drain. Use an I/O-enabled Tokio runtime;
   the example also needs Tokio's `macros` feature.
+- For shared endpoints and streams, `run_tokio()` awaits native shutdown
+  (when requested), endpoint retirement and pending buffer destruction via
+  `spawn_blocking`. At most four such jobs run concurrently. A submitted
+  job owns the driver even if the waiter is cancelled. Keep awaiting the
+  driver to observe cleanup errors. Local drivers and `run()` retire inline;
+  explicit endpoint `abort()` and dropping a driver before handoff can
+  also block. Discovery, connect and accept remain synchronous.
 - `depth` is a separate budget for transmits (SEND, READ, WRITE, atomics) and receives, up to
   `endpoint.max_async_depth()`. `send` and `recv` wait for admission and
   completion. `try_send` and `try_recv` post immediately and return a
@@ -154,8 +166,8 @@ async fn exchange(endpoint: Endpoint) -> Result<Vec<u8>> {
 - Posted operations own their buffers until completion. Dropping a ticket or
   timing out an already posted receive detaches the waiter; that receive can
   still consume a message. Use `abort()` to retire the entire connection.
-- The driver stops after the last handle and ticket are dropped. Dropping the
-  driver closes the endpoint and wakes outstanding waiters with `Error::Closed`.
+- The driver stops after the last handle and ticket are dropped. Retirement
+  closes the endpoint and wakes outstanding waiters with `Error::Closed`.
 
 ## SEND/RECV byte streams
 
@@ -283,40 +295,76 @@ apply.
 
 ## Pipelined read-ring streams
 
-Use RMA discovery and `endpoint.into_read_ring()?` on both ends of a fresh
-RDMA CM InfiniBand RC connection. Drive the returned `StreamDriver` as in
-the SEND/RECV example. A write waits for setup, then gathers up to 4096
+Use RMA discovery and select the read ring **before** connection
+establishment on both ends of an RDMA CM InfiniBand RC connection.
+These calls return a `(ByteStream, StreamDriver)` pair. Choose `Local`
+or `Shared` independently on each peer.
+
+| Progress | Client | Server |
+|---|---|---|
+| `driver.run()` | `fabric.connect_read_ring::<Local>(timeout)?` | `listener.accept_read_ring::<Local>(timeout)?` |
+| `driver.run_tokio()` | `fabric.connect_read_ring_fd::<Shared>(timeout)?` | `listener.accept_read_ring_fd::<Shared>(timeout)?` |
+
+Both paths post the 58-byte token receive after `fi_enable` but before
+`fi_connect` or `fi_accept`. This prevents an early peer SEND from
+finding an empty receive queue. The receive occupies one slot until CQ
+dispatch. Its completion can arrive before the driver starts. No token
+is sent until `FI_CONNECTED` and notification setup are complete.
+
+Dedicated constructors advertise 256 notification slots and require depth
+258 in each direction, reserving 516 combined CQ entries. Both peers must
+upgrade to `LFR2`; `LFR1` is rejected without fallback.
+`endpoint.into_read_ring()` and `endpoint.into_shared_read_ring()` also
+use `LFR2`, advertising 43 slots to fit the existing CQ (minimum depth
+45). Peers can advertise different windows. Established endpoints only post the
+token receive when the driver runs and may incur receiver-not-ready
+retries. Generic endpoints do not reserve a read-ring receive.
+
+Drive the returned `StreamDriver` as in the SEND/RECV example.
+A write waits for setup, then gathers up to 4096
 bytes directly into a reusable registered send slot and posts a WRITE with
 CQ data. A pending write retains no caller bytes. `flush` waits for local
 WRITE completions, not peer consumption.
 
 This mode requires Linux x86-64 or AArch64, matching native byte order,
 virtual-address MRs, ordered WRITEs and SEND-after-WRITE, 32-bit
-`FI_RX_CQ_DATA` notifications on preposted receives and depth 45 or greater.
-It assumes coherent, **untorn aligned four-byte remote READs** during CPU
+`FI_RX_CQ_DATA` notifications on preposted receives and sufficient depth.
+It assumes coherent, **untorn aligned words within an eight-byte READ** during CPU
 updates. Libfabric has no capability bit for this property. The sender
 rejects samples outside the ring or between record boundaries, but cannot
 detect a torn value that looks like a valid boundary. TCP is rejected;
 use the credit ring there instead.
 
-- The `LFR1` token contains a native-endian `u32` value of 1 and two
+- The `LFR2` token contains a native-endian `u16` value of 1, a big-endian
+  `u16` notification window (minimum three) and two
   25-byte descriptors: a write-only 64 KiB payload ring and a separate
-  read-only eight-byte control region. Each peer posts the token receive
-  and 44 notification receives before sending its token. The driver reposts
-  the same registered notification slots, including the one-byte FIN storage.
+  read-only 12-byte control region. Each peer posts the token receive
+  and its window plus one FIN receive before sending its token. The driver reposts
+  the same notification slots. They use distinct bytes of one pooled
+  allocation, registered once when local registration is required. Any
+  slot can receive the one-byte FIN. An outstanding receive keeps the
+  entire pool live until completion or successful endpoint retirement.
 - The WRITE notification encodes `offset << 16 | length`. A zero-length
   WRITE skips the remaining suffix on wrap. The reader copies out of the
   registered ring as above and publishes the consumed head at control
   offset zero only across fully released records, including padding.
+- Each successful replacement of a data or padding receive increments
+  the cumulative `u32` repost count at offset four, even for unread data.
+  The sender charges one notification per WRITE against the peer window,
+  reserving both slots before wrapping. Only observed reposts restore slots;
+  only a head advance restores bytes. Local completion and `flush` do neither.
 - The sender reserves a one-byte gap and 128 extra bytes. It pipelines
-  WRITEs while one four-byte head READ is outstanding, refreshing on byte
-  pressure or when fewer than two more equal-sized payloads would fit.
+  WRITEs while one eight-byte feedback READ is outstanding. Validate the head
+  and wrapping repost delta independently before applying either. It refreshes on
+  byte or notification pressure, and proactively after a WRITE if at most
+  one quarter of the peer window remains (64 of 256) or fewer than two equal-sized
+  payloads would fit.
   The 43-entry pipeline reserves space for padding, data and a READ.
   When this guard blocks a write, a head READ also provides a wakeup even
   if the head hasn't moved. There are no credit messages or polling timers.
 - Shutdown drains accepted WRITEs and the outstanding READ before sending
   a plain one-byte FIN (`0x01`). After both FINs the acceptor publishes
-  `u32::MAX` at control offset four. The connector reads that READY word
+  `u32::MAX` at control offset eight. The connector reads that READY word
   before disconnecting. EOF and local write shutdown do not wait for READY.
 
 ## Tonic gRPC

@@ -86,12 +86,14 @@ impl<M: Threading> Payload<'_, M> {
 
 struct State<M: Threading> {
     pending: HashMap<usize, Pending<M>>,
+    setup_recv: Option<oneshot::Receiver<Result<Received>>>,
     endpoint: Endpoint,
     next_id: usize,
     transmits: usize,
     depth: usize,
     retry: bool,
     watch_disconnect: bool,
+    disconnect: bool,
     no_handles: bool,
 }
 
@@ -175,17 +177,33 @@ impl Endpoint {
                 "depth must be in 1..=max_async_depth",
             ));
         }
+        // A peer's setup SEND may already be on the CQ. Preserve its context
+        // and charge one receive until dispatch, even before the stream polls.
+        let mut pending = HashMap::with_capacity(2 * depth);
+        let setup_recv = self.take_preposted_recv().map(|buffer| {
+            let (done, result) = oneshot::channel();
+            pending.insert(
+                Endpoint::INITIAL_RECV_ID,
+                Pending {
+                    work: Work::Owned(buffer, done),
+                    direction: FI_RECV,
+                },
+            );
+            result
+        });
         let shared = M::Ptr::from(Core::<M> {
             writes: M::Lock::from(std::mem::take(&mut self.writes)),
             write_ready: Event::new(),
             state: M::Lock::from(Some(State {
-                pending: HashMap::with_capacity(2 * depth),
+                next_id: Endpoint::INITIAL_RECV_ID + pending.len(),
+                pending,
+                setup_recv,
                 endpoint: self,
-                next_id: 1,
                 transmits: 0,
                 depth,
                 retry: false,
                 watch_disconnect: false,
+                disconnect: false,
                 no_handles: false,
             })),
             progress: AtomicWaker::new(),
@@ -197,6 +215,16 @@ impl Endpoint {
 }
 
 impl<M: Threading> AsyncEndpoint<M> {
+    pub(crate) fn take_setup_recv(&self) -> Result<Option<Submitted<Received, M>>> {
+        let mut guard = self.0.state.access();
+        let state = guard.as_mut().ok_or(Error::Closed)?;
+        Ok(state.setup_recv.take().map(|result| Submitted {
+            result,
+            output: std::convert::identity,
+            _endpoint: self.clone(),
+        }))
+    }
+
     /// Insert a peer into the endpoint's address vector synchronously.
     pub fn add_peer(&self, peer: SocketAddr) -> Result<()> {
         self.0
@@ -528,18 +556,13 @@ impl<M: Threading> AsyncEndpoint<M> {
             .pending
             .get_mut(&id)
             .expect("operation just registered");
-        let post = |buffer: &mut Buffer, write_len| unsafe {
-            buffer.post(
-                ep,
-                op,
-                dest,
-                std::ptr::without_provenance_mut(id),
-                write_len,
-            )
-        };
-        let posted = match &mut pending.work {
-            Work::Owned(buffer, _) => post(buffer, None),
-            Work::Slot(slot) => slot.submit(post),
+        let context = std::ptr::without_provenance_mut(id);
+        // SAFETY: the live endpoint owns the pending entry through CQ dispatch or retirement.
+        let posted = unsafe {
+            match &mut pending.work {
+                Work::Owned(buffer, _) => buffer.post(ep, op, dest, context, None),
+                Work::Slot(slot) => slot.submit(ep, op, dest, context),
+            }
         };
         if let Err(error) = posted {
             let pending = state
@@ -577,13 +600,16 @@ impl<M: Threading> AsyncEndpoint<M> {
     }
 
     pub(crate) fn disconnect(&self) -> Result<()> {
-        {
-            let guard = self.0.state.access();
-            let state = guard.as_ref().ok_or(Error::Closed)?;
-            let ep = state.endpoint.ep()?.ptr();
-            crate::error::check("fi_shutdown", unsafe { fi_shutdown(ep, 0) })?;
-        }
-        self.0.close()
+        // Only the private stream connector requests shutdown, after the
+        // final protocol exchange. Let the driver own both shutdown and close.
+        self.0
+            .state
+            .access()
+            .as_mut()
+            .ok_or(Error::Closed)?
+            .disconnect = true;
+        self.0.progress.wake();
+        Ok(())
     }
 }
 
@@ -620,21 +646,36 @@ impl<M: Threading> Core<M> {
         let Some(mut state) = guard.take() else {
             return Ok(());
         };
-        let result = state.retire();
+        let shutdown = if state.disconnect {
+            state.endpoint.ep().and_then(|ep| {
+                crate::error::check("fi_shutdown", unsafe { fi_shutdown(ep.ptr(), 0) })
+            })
+        } else {
+            Ok(())
+        };
+        let retired = state.retire();
+        if let (Err(_), Err(error)) = (&shutdown, &retired) {
+            tracing::error!(%error, "endpoint retirement failed after shutdown error");
+        }
         drop(guard);
         drop(state);
         self.write_ready.notify(usize::MAX);
         self.capacity.notify(usize::MAX);
         self.progress.wake();
-        result
+        shutdown.and(retired)
     }
 }
 
 impl<M: Threading> CompletionDriver<M> {
+    pub(crate) fn close(self) -> Result<()> {
+        self.0.close()
+    }
+
     /// Runtime-independent busy polling. Each poll handles at most 32 completions.
     pub async fn run(self) -> Result<()> {
         self.drive(|_| Ok(false), |_| unreachable!("busy polling never parks"))
-            .await
+            .await?;
+        self.close()
     }
 
     async fn drive(
@@ -651,9 +692,8 @@ impl<M: Threading> CompletionDriver<M> {
                 let Some(state) = guard.as_mut() else {
                     return Poll::Ready(Ok(()));
                 };
-                if state.no_handles {
-                    drop(guard);
-                    return Poll::Ready(self.0.close());
+                if state.no_handles || state.disconnect {
+                    return Poll::Ready(Ok(()));
                 }
                 let Some(entry) = batch.read(&state.endpoint, remaining)? else {
                     // On verbs, even an empty EQ read enters the kernel. After
@@ -669,8 +709,7 @@ impl<M: Threading> CompletionDriver<M> {
                                 if state.pending.is_empty()
                                     || (state.watch_disconnect && state.transmits == 0) =>
                             {
-                                drop(guard);
-                                return Poll::Ready(self.0.close());
+                                return Poll::Ready(Ok(()));
                             }
                             result => result?,
                         }
@@ -764,5 +803,100 @@ impl<M: Threading> Drop for CompletionDriver<M> {
         if let Err(error) = self.0.close() {
             tracing::error!(%error, "async endpoint close failed; retaining pending storage");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FabricInfo;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn tcp(infos: Vec<FabricInfo>) -> FabricInfo {
+        infos
+            .into_iter()
+            .find(|i| i.provider_name() == c"tcp")
+            .expect("TCP loopback")
+    }
+
+    #[test]
+    fn failed_preparation_retires_the_endpoint_with_a_posted_receive() -> Result<()> {
+        let listener = tcp(FabricInfo::for_listen_rma(([127, 0, 0, 1], 0).into())?)
+            .open()?
+            .listen()?;
+        let fabric = tcp(FabricInfo::for_connect_rma(listener.local_addr()?)?).open()?;
+        let mut grant = None;
+        let result = fabric.connect_with_wait(WAIT, FI_WAIT_UNSPEC, 1, |ep| {
+            grant = Some(ep.export(vec![7], RemoteAccess::Write)?);
+            ep.prepost_recv(1)?;
+            ep.prepost_recv(1)
+        });
+        assert!(matches!(
+            result,
+            Err(Error::InvalidArgument("receive already posted"))
+        ));
+        assert_eq!(grant.unwrap().try_reclaim()?, [7]);
+        Ok(())
+    }
+
+    type Pair<M> = (AsyncEndpoint<M>, CompletionDriver<M>);
+
+    fn preposted_pair() -> Result<(Pair<Local>, Pair<Shared>)> {
+        let mut listener = tcp(FabricInfo::for_listen(([127, 0, 0, 1], 0).into())?)
+            .open()?
+            .listen()?;
+        let address = listener.local_addr()?;
+        let client = std::thread::spawn(move || {
+            tcp(FabricInfo::for_connect(address)?)
+                .open()?
+                .connect_with_wait(WAIT, FI_WAIT_UNSPEC, 1, |ep| ep.prepost_recv(1))?
+                .into_shared(1)
+        });
+        let server = listener
+            .accept_with_wait(WAIT, FI_WAIT_UNSPEC, 1, |ep| ep.prepost_recv(1))?
+            .into_local(1)?;
+        Ok((server, client.join().unwrap()?))
+    }
+
+    #[tokio::test]
+    async fn dropping_driver_before_first_poll_closes_setup_ticket() -> Result<()> {
+        let (_peer, (endpoint, driver)) = preposted_pair()?;
+        let ticket = endpoint.take_setup_recv()?.expect("preposted ticket");
+        drop(driver);
+        assert!(matches!(ticket.await, Err(Error::Closed)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initial_receive_keeps_its_depth_and_completion_until_claimed() -> Result<()> {
+        let ((a, da), (b, db)) = preposted_pair()?;
+        assert!(matches!(
+            a.try_recv(vec![0]),
+            Err(TrySubmitError::WouldBlock(_))
+        ));
+        assert!(matches!(
+            b.try_recv(vec![0]),
+            Err(TrySubmitError::WouldBlock(_))
+        ));
+
+        async fn exchange<M: Threading>(ep: AsyncEndpoint<M>) -> Result<()> {
+            ep.send(vec![1]).await?;
+            // At depth one the second receive cannot be admitted until the
+            // initial completion has been dispatched, before we take its ticket.
+            let (_, next) = tokio::try_join!(ep.send(vec![2]), ep.recv(vec![0]))?;
+            assert_eq!(next.buffer, [2]);
+            let initial = ep.take_setup_recv()?.expect("preposted ticket");
+            assert!(ep.take_setup_recv()?.is_none());
+            assert_eq!(initial.await?.buffer, [1]);
+            Ok(())
+        }
+        tokio::time::timeout(WAIT, async {
+            tokio::try_join!(da.run(), db.run(), exchange(a), exchange(b))
+        })
+        .await
+        .expect("setup receive stalled")?;
+        Ok(())
     }
 }

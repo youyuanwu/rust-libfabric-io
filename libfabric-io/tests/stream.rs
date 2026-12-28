@@ -354,11 +354,76 @@ fn credit_requires_rma_discovery() -> Result {
 
 #[test]
 fn read_ring_rejects_tcp() -> Result {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let listener = FabricInfo::for_listen_rma(addr)?
+        .into_iter()
+        .find(|i| i.provider_name() == c"tcp")
+        .unwrap()
+        .open()?
+        .listen()?;
+    let fabric = FabricInfo::for_connect_rma(listener.local_addr()?)?
+        .into_iter()
+        .find(|i| i.provider_name() == c"tcp")
+        .unwrap()
+        .open()?;
+    // No accept: the dedicated path must reject the provider before CM.
+    assert!(matches!(
+        fabric.connect_read_ring::<libfabric_io::Local>(WAIT),
+        Err(Error::Unsupported(_))
+    ));
+
     async fn check(ep: Endpoint) -> Result {
         assert!(matches!(ep.into_read_ring(), Err(Error::Unsupported(_))));
         Ok(())
     }
     ring_pair(c"tcp", false, check, check)
+}
+
+#[test]
+fn read_ring_preposted_setup() -> Result {
+    let Some(info) = FabricInfo::local_ipv4_rma()?.into_iter().find(|info| {
+        info.provider_name() == c"verbs" && info.domain_name().to_bytes().starts_with(b"rxe")
+    }) else {
+        tracing::warn!("SKIPPED: read ring requires a local RXE verbs provider");
+        return Ok(());
+    };
+    let mut listener = info.open()?.listen()?;
+    let addr = listener.local_addr()?;
+    let client = std::thread::spawn(move || -> Result {
+        let fabric = FabricInfo::for_connect_rma(addr)?
+            .into_iter()
+            .find(|info| info.provider_name() == c"verbs")
+            .expect("matching provider")
+            .open()?;
+        let (mut stream, driver) = fabric.connect_read_ring::<libfabric_io::Local>(WAIT)?;
+        run(async {
+            let io = async move {
+                stream.write_all(b"setup").await?;
+                stream.close().await?;
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response).await?;
+                assert_eq!(response, b"ok");
+                Result::Ok(())
+            };
+            let (work, progress) = tokio::join!(io, driver.run());
+            progress?;
+            work
+        })
+    });
+    let (mut stream, driver) = listener.accept_read_ring::<libfabric_io::Shared>(WAIT)?;
+    run(async {
+        let io = async move {
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await?;
+            assert_eq!(request, b"setup");
+            stream.write_all(b"ok").await?;
+            Result::Ok(())
+        };
+        let (work, progress) = tokio::join!(io, driver.run());
+        progress?;
+        work
+    })?;
+    client.join().unwrap()
 }
 
 #[test]
@@ -370,14 +435,14 @@ fn read_ring_pipeline_heartbeat_and_shutdown() -> Result {
             let (mut stream, driver) = ep.into_read_ring()?;
             let io = async move {
                 stream.write_all(&[0]).await?;
-                // Do not poll the driver between writes: 41 posts fit, then
-                // the three-entry guard must block even with ample free bytes.
-                for i in 1..41 {
+                // Without driver polls, 40 WRITEs plus the proactive head
+                // READ reach the three-entry guard even with ample free bytes.
+                for i in 1..40 {
                     assert_eq!(stream.write(&[i]).now_or_never().unwrap()?, 1);
                 }
                 assert!(stream.write(&[255]).now_or_never().is_none());
                 assert!(stream.flush().now_or_never().is_none());
-                stream.write_all(&[41]).await?;
+                stream.write_all(&[40, 41]).await?;
                 stream.close().await?;
                 stream.close().await?;
                 assert_eq!(
@@ -400,6 +465,43 @@ fn read_ring_pipeline_heartbeat_and_shutdown() -> Result {
                 stream.read_to_end(&mut data).await?;
                 assert_eq!(data, (0..42).collect::<Vec<_>>());
                 stream.write_all(b"ok").await?;
+                Result::Ok(())
+            };
+            let (work, progress) = tokio::join!(io, driver.run());
+            progress?;
+            work
+        },
+    )
+}
+
+#[test]
+fn read_ring_reposts_restore_notifications_before_application_reads() -> Result {
+    let (resume, wait) = futures_channel::oneshot::channel();
+    ring_pair(
+        c"verbs",
+        false,
+        async move |ep| {
+            let (mut stream, driver) = ep.into_read_ring()?;
+            let io = async move {
+                for i in 0..100 {
+                    stream.write_all(&[i]).await?;
+                }
+                stream.flush().await?;
+                resume.send(()).unwrap();
+                stream.close().await?;
+                Result::Ok(())
+            };
+            let (work, progress) = tokio::join!(io, driver.run());
+            progress?;
+            work
+        },
+        async move |ep| {
+            let (mut stream, driver) = ep.into_read_ring()?;
+            let io = async move {
+                wait.await?;
+                let mut data = Vec::new();
+                stream.read_to_end(&mut data).await?;
+                assert_eq!(data, (0..100).collect::<Vec<_>>());
                 Result::Ok(())
             };
             let (work, progress) = tokio::join!(io, driver.run());
@@ -442,9 +544,10 @@ fn read_ring_overlaps_proactive_refresh_and_rejects_mid_record_head() -> Result 
         async move |mut ep| {
             let mut token = [0; 58];
             assert_eq!(ep.recv(&mut token, WAIT)?, token.len());
-            assert_eq!(&token[..4], b"LFR1");
+            assert_eq!(&token[..4], b"LFR2");
+            assert_eq!(&token[6..8], &43u16.to_be_bytes());
             let data = ep.export(vec![0; 65536], RemoteAccess::Write)?;
-            let mut words = vec![0; 8];
+            let mut words = vec![0; 12];
             words[..4].copy_from_slice(&1u32.to_ne_bytes());
             let control = ep.export(words, RemoteAccess::Read)?;
             token[8..33].copy_from_slice(&data.descriptor().to_bytes());
@@ -632,6 +735,33 @@ fn disconnect_without_fin_is_not_eof() -> Result {
             let (mut stream, driver) = ep.into_stream()?;
             let mut buf = [0; 1];
             let (read, progress) = tokio::join!(stream.read(&mut buf), driver.run());
+            assert!(progress.is_err());
+            assert_eq!(read.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            Ok(())
+        },
+    )
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn shared_fd_credit_disconnect_after_setup_is_not_eof() -> Result {
+    ring_pair(
+        c"tcp",
+        true,
+        async |mut ep| {
+            credit_peer(&mut ep)?;
+            assert_eq!(ep.recv_write_data(WAIT)?, 1);
+            ep.close()?;
+            Ok(())
+        },
+        async |ep| {
+            let (mut stream, driver) = ep.into_shared_credit_ring()?;
+            let mut byte = [0];
+            let io = async {
+                stream.write_all(b"x").await?;
+                stream.read(&mut byte).await
+            };
+            let (read, progress) = tokio::join!(io, driver.run_tokio());
             assert!(progress.is_err());
             assert_eq!(read.unwrap_err().kind(), ErrorKind::UnexpectedEof);
             Ok(())
