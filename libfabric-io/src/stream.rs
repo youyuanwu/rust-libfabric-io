@@ -18,13 +18,14 @@ mod message;
 mod read;
 use driver::Protocol;
 pub use driver::StreamDriver;
+pub use message::{PoolConfig, SendRecvConfig};
 pub use read::READ_RING_WINDOW;
 
 pub(crate) const FRAME_SIZE: usize = 64 * 1024;
-const WINDOW: usize = 8;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Role {
+/// Determines the receive headroom for a stream connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
     Connector,
     Acceptor,
 }
@@ -54,7 +55,7 @@ struct State<M: Threading> {
 }
 
 enum Transport<M: Threading> {
-    Messages,
+    Messages(SendRecvConfig),
     Credit(credit::Ring),
     Read(Box<read::Ring<M>>),
 }
@@ -81,12 +82,6 @@ impl<M: Threading> Shared<M> {
 pub struct ByteStream<M: Threading = Local>(M::Ptr<Shared<M>>);
 
 impl Endpoint {
-    /// Dedicate an ordered, connected message endpoint to byte I/O.
-    /// Both peers must use this protocol from the start of the connection.
-    pub fn into_stream(self) -> Result<(ByteStream, StreamDriver)> {
-        self.stream(|_| Ok(Transport::Messages))
-    }
-
     /// Dedicate a connected RMA endpoint to a credit-controlled byte ring.
     /// Both peers must select this transport and drive setup concurrently.
     pub fn into_credit_ring(self) -> Result<(ByteStream, StreamDriver)> {
@@ -101,13 +96,6 @@ impl Endpoint {
     /// when possible: an already connected endpoint cannot prepost the setup receive.
     pub fn into_read_ring(self) -> Result<(ByteStream, StreamDriver)> {
         self.read_ring(read::ESTABLISHED_WINDOW)
-    }
-
-    /// Like [`Self::into_stream`], with a movable stream and driver.
-    pub fn into_shared_stream(
-        self,
-    ) -> Result<(ByteStream<crate::Shared>, StreamDriver<crate::Shared>)> {
-        self.stream(|_| Ok(Transport::Messages))
     }
 
     /// Like [`Self::into_credit_ring`], with a movable stream and driver.
@@ -167,7 +155,7 @@ impl<M: Threading> ByteStream<M> {
                 let memory = match &self.0.transport {
                     Transport::Credit(ring) => &ring.memory,
                     Transport::Read(ring) => &ring.memory,
-                    Transport::Messages => unreachable!("slot belongs to a ring"),
+                    Transport::Messages(_) => unreachable!("slot belongs to a ring"),
                 };
                 if let Err(error) = memory.copy_into(offset + state.offset, dst) {
                     drop(state);
@@ -211,11 +199,15 @@ impl<M: Threading> ByteStream<M> {
         let Some(buf) = state.output.as_mut().filter(|buf| buf.len() == 0) else {
             return Poll::Pending;
         };
+        let limit = match &self.0.transport {
+            Transport::Messages(config) => config.send.buffer_size,
+            _ => FRAME_SIZE,
+        };
         let n = slices
             .iter()
             .map(|s| s.len())
             .fold(0, usize::saturating_add)
-            .min(FRAME_SIZE);
+            .min(limit);
         buf.gather(slices, n);
         drop(state);
         self.0.progress.wake();

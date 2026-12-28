@@ -1,4 +1,4 @@
-use libfabric_io::{ByteStream, Endpoint, Result, Shared, StreamDriver};
+use libfabric_io::{ByteStream, Result, Shared, StreamDriver, Threading};
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -9,19 +9,21 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use tokio::sync::oneshot;
 use tonic::transport::server::Connected;
 
-/// Select the same byte protocol on both peers. Both rings require RMA discovery.
-#[derive(Clone, Copy, Debug)]
-pub enum Protocol {
-    SendRecv,
-    CreditRing,
-    ReadRing,
-}
-
 /// Available in the extensions of an incoming tonic request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FabricConnectInfo {
     pub local_addr: SocketAddr,
     pub remote_addr: SocketAddr,
+}
+
+impl FabricConnectInfo {
+    fn from_pair<M: Threading>(stream: &ByteStream<M>, driver: &StreamDriver<M>) -> Result<Self> {
+        let (local_addr, remote_addr) = driver.connection_addrs(stream)?;
+        Ok(Self {
+            local_addr,
+            remote_addr,
+        })
+    }
 }
 
 /// Sendable tonic I/O over either a local bridge or a shared byte stream.
@@ -69,19 +71,11 @@ struct Bridge {
 }
 
 impl FabricStream {
-    /// Dedicate a freshly connected endpoint to gRPC. Keep the returned driver
+    /// Wrap a local stream and its driver for gRPC. Keep the returned driver
     /// local and pass only the stream to tonic. Flush covers admission to
     /// the bounded pipe. Shutdown waits for local protocol FIN.
-    pub fn new(endpoint: Endpoint, protocol: Protocol) -> Result<(Self, FabricDriver)> {
-        let info = FabricConnectInfo {
-            local_addr: endpoint.local_addr()?,
-            remote_addr: endpoint.peer_addr()?,
-        };
-        let (stream, driver) = match protocol {
-            Protocol::SendRecv => endpoint.into_stream()?,
-            Protocol::CreditRing => endpoint.into_credit_ring()?,
-            Protocol::ReadRing => endpoint.into_read_ring()?,
-        };
+    pub fn new((stream, driver): (ByteStream, StreamDriver)) -> Result<(Self, FabricDriver)> {
+        let info = FabricConnectInfo::from_pair(&stream, &driver)?;
         let (io, local) = tokio::io::duplex(64 * 1024);
         let (fin_sent, done) = oneshot::channel();
         let peer_fin = Arc::new(AtomicBool::new(false));
@@ -107,18 +101,9 @@ impl FabricStream {
     /// Direct tonic I/O without the local pipe. Both halves can move to
     /// Tokio workers. Flush waits for the stream's local completions.
     pub fn new_shared(
-        endpoint: Endpoint,
-        protocol: Protocol,
+        (stream, driver): (ByteStream<Shared>, StreamDriver<Shared>),
     ) -> Result<(Self, StreamDriver<Shared>)> {
-        let info = FabricConnectInfo {
-            local_addr: endpoint.local_addr()?,
-            remote_addr: endpoint.peer_addr()?,
-        };
-        let (stream, driver) = match protocol {
-            Protocol::SendRecv => endpoint.into_shared_stream()?,
-            Protocol::CreditRing => endpoint.into_shared_credit_ring()?,
-            Protocol::ReadRing => endpoint.into_shared_read_ring()?,
-        };
+        let info = FabricConnectInfo::from_pair(&stream, &driver)?;
         Ok((
             Self {
                 info,

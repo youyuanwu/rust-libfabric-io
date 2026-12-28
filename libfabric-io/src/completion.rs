@@ -1,4 +1,4 @@
-use crate::endpoint::{Buffer, Operation};
+use crate::endpoint::{Buffer, Operation, QueueDepths};
 use crate::queue::{Batch, CqData, WriteQueue, receive_info};
 use crate::threading::Access;
 use crate::{Endpoint, Error, ExportedRegion, RemoteAccess, RemoteRegion, Result};
@@ -90,7 +90,7 @@ struct State<M: Threading> {
     endpoint: Endpoint,
     next_id: usize,
     transmits: usize,
-    depth: usize,
+    depths: QueueDepths,
     retry: bool,
     watch_disconnect: bool,
     disconnect: bool,
@@ -143,7 +143,7 @@ pub struct CompletionDriver<M: Threading = Local>(M::Ptr<Core<M>>);
 impl Endpoint {
     /// Maximum per-direction depth supported by this endpoint and its shared CQ.
     pub fn max_async_depth(&self) -> usize {
-        self.max_depth
+        self.max_depths.send.min(self.max_depths.recv)
     }
 
     /// Use independent transmit (SEND, READ, WRITE, atomics) and receive budgets.
@@ -153,7 +153,7 @@ impl Endpoint {
 
     /// Direct submission and progress on the current thread.
     pub fn into_local(self, depth: usize) -> Result<(AsyncEndpoint, CompletionDriver)> {
-        self.into_mode(depth)
+        self.into_mode(QueueDepths::symmetric(depth))
     }
 
     /// Share submissions across workers, with one movable completion driver.
@@ -161,25 +161,29 @@ impl Endpoint {
         self,
         depth: usize,
     ) -> Result<(AsyncEndpoint<Shared>, CompletionDriver<Shared>)> {
-        self.into_mode(depth)
+        self.into_mode(QueueDepths::symmetric(depth))
     }
 
     pub(crate) fn into_mode<M: Threading>(
         mut self,
-        depth: usize,
+        depths: QueueDepths,
     ) -> Result<(AsyncEndpoint<M>, CompletionDriver<M>)> {
         self.ep()?;
         if M::SHARED && !self.domain().supports_shared() {
             return Err(Error::Unsupported("shared mode requires FI_THREAD_SAFE"));
         }
-        if depth == 0 || depth > self.max_depth {
+        if depths.send == 0
+            || depths.recv == 0
+            || depths.send > self.max_depths.send
+            || depths.recv > self.max_depths.recv
+        {
             return Err(Error::InvalidArgument(
                 "depth must be in 1..=max_async_depth",
             ));
         }
         // A peer's setup SEND may already be on the CQ. Preserve its context
         // and charge one receive until dispatch, even before the stream polls.
-        let mut pending = HashMap::with_capacity(2 * depth);
+        let mut pending = HashMap::with_capacity(depths.send + depths.recv);
         let setup_recv = self.take_preposted_recv().map(|buffer| {
             let (done, result) = oneshot::channel();
             pending.insert(
@@ -200,7 +204,7 @@ impl Endpoint {
                 setup_recv,
                 endpoint: self,
                 transmits: 0,
-                depth,
+                depths,
                 retry: false,
                 watch_disconnect: false,
                 disconnect: false,
@@ -215,6 +219,11 @@ impl Endpoint {
 }
 
 impl<M: Threading> AsyncEndpoint<M> {
+    pub(crate) fn with_endpoint<T>(&self, f: impl FnOnce(&Endpoint) -> Result<T>) -> Result<T> {
+        let guard = self.0.state.access();
+        f(&guard.as_ref().ok_or(Error::Closed)?.endpoint)
+    }
+
     pub(crate) fn take_setup_recv(&self) -> Result<Option<Submitted<Received, M>>> {
         let mut guard = self.0.state.access();
         let state = guard.as_mut().ok_or(Error::Closed)?;
@@ -527,12 +536,12 @@ impl<M: Threading> AsyncEndpoint<M> {
         let state = guard.as_mut().ok_or(Error::Closed)?;
         let dest = op.validate(&state.endpoint)?;
         let direction = op.flag();
-        let count = if direction == FI_RECV {
-            state.pending.len() - state.transmits
+        let full = if direction == FI_RECV {
+            state.pending.len() - state.transmits == state.depths.recv
         } else {
-            state.transmits
+            state.transmits == state.depths.send
         };
-        if count == state.depth {
+        if full {
             return Err(TrySubmitError::WouldBlock(payload.unposted()));
         }
         let id = state.next_id;

@@ -19,6 +19,42 @@ pub struct Listener {
     fabric: Fabric,
 }
 
+/// Per-endpoint operation limits, including protocol headroom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueDepths {
+    pub send: usize,
+    pub recv: usize,
+}
+
+impl QueueDepths {
+    pub(crate) fn symmetric(depth: usize) -> Self {
+        Self {
+            send: depth,
+            recv: depth,
+        }
+    }
+}
+
+pub(crate) enum QueueRequest {
+    UpTo(usize),
+    Exact(QueueDepths),
+}
+
+impl QueueRequest {
+    fn resolve(self, tx: usize, rx: usize) -> Result<QueueDepths> {
+        match self {
+            Self::UpTo(limit) => Ok(QueueDepths::symmetric(tx.min(rx).min(limit))),
+            Self::Exact(depths) if depths.send > tx || depths.recv > rx => {
+                Err(Error::QueueCapacity {
+                    requested: depths,
+                    available: QueueDepths { send: tx, recv: rx },
+                })
+            }
+            Self::Exact(depths) => Ok(depths),
+        }
+    }
+}
+
 impl Fabric {
     /// Bind a connectionless reliable datagram endpoint. No listen or accept is needed.
     pub fn bind_rdm(&self) -> Result<Endpoint> {
@@ -34,7 +70,12 @@ impl Fabric {
         if !self.info.is_rdm() {
             return Err(Error::InvalidArgument("bind_rdm requires RDM discovery"));
         }
-        let endpoint = Endpoint::open(self, &self.info.raw, wait, Endpoint::DEFAULT_DEPTH)?;
+        let endpoint = Endpoint::open(
+            self,
+            &self.info.raw,
+            wait,
+            QueueRequest::UpTo(Endpoint::DEFAULT_DEPTH),
+        )?;
         endpoint.enable()?;
         Ok(endpoint)
     }
@@ -77,23 +118,31 @@ impl Fabric {
         depth: usize,
         prepare: impl FnOnce(&mut Endpoint) -> Result<()>,
     ) -> Result<Endpoint> {
+        let (mut endpoint, connect) =
+            self.prepare_connect(timeout, wait, QueueRequest::UpTo(depth))?;
+        prepare(&mut endpoint)?;
+        connect(&endpoint)?;
+        Ok(endpoint)
+    }
+
+    pub(crate) fn prepare_connect(
+        &self,
+        timeout: Duration,
+        wait: fi_wait_obj,
+        queues: QueueRequest,
+    ) -> Result<(Endpoint, impl FnOnce(&Endpoint) -> Result<()> + '_)> {
         let timeout = milliseconds(timeout)?;
         let info = &self.info.raw;
         let dest = unsafe { (*info.0.as_ptr()).dest_addr };
         if self.info.source || dest.is_null() {
             return Err(Error::InvalidArgument("connect requires a remote address"));
         }
-        let mut endpoint = Endpoint::open(self, info, wait, depth)?;
+        let endpoint = Endpoint::open(self, info, wait, queues)?;
         endpoint.enable()?;
-        prepare(&mut endpoint)?;
-        unsafe {
-            check(
-                "fi_connect",
-                fi_connect(endpoint.ep()?.ptr(), dest, null(), 0),
-            )?
-        };
-        endpoint.wait_connected(timeout)?;
-        Ok(endpoint)
+        Ok((endpoint, move |ep: &Endpoint| {
+            unsafe { check("fi_connect", fi_connect(ep.ep()?.ptr(), dest, null(), 0))? };
+            ep.wait_connected(timeout)
+        }))
     }
 }
 
@@ -143,11 +192,24 @@ impl Listener {
         depth: usize,
         prepare: impl FnOnce(&mut Endpoint) -> Result<()>,
     ) -> Result<Endpoint> {
+        let (mut endpoint, accept) =
+            self.prepare_accept(timeout, wait, QueueRequest::UpTo(depth))?;
+        prepare(&mut endpoint)?;
+        accept(&endpoint)?;
+        Ok(endpoint)
+    }
+
+    pub(crate) fn prepare_accept(
+        &mut self,
+        timeout: Duration,
+        wait: fi_wait_obj,
+        queues: QueueRequest,
+    ) -> Result<(Endpoint, impl FnOnce(&Endpoint) -> Result<()>)> {
         let timeout = milliseconds(timeout)?;
         let event = self.events.wait_event(FI_CONNREQ, timeout)?;
         let info =
             Info(NonNull::new(event.info).ok_or(Error::Unexpected("missing connection info"))?);
-        let mut endpoint = match Endpoint::open(&self.fabric, &info, wait, depth) {
+        let endpoint = match Endpoint::open(&self.fabric, &info, wait, queues) {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let ret = unsafe { fi_reject(self.pep.ptr(), (*event.info).handle, null(), 0) };
@@ -160,10 +222,11 @@ impl Listener {
         // fi_endpoint has consumed the request. Later failures close the endpoint
         // rather than passing the same request handle to fi_reject.
         endpoint.enable()?;
-        prepare(&mut endpoint)?;
-        unsafe { check("fi_accept", fi_accept(endpoint.ep()?.ptr(), null(), 0))? };
-        endpoint.wait_connected(timeout)?;
-        Ok(endpoint)
+        Ok((endpoint, move |ep: &Endpoint| {
+            let _info = info;
+            unsafe { check("fi_accept", fi_accept(ep.ep()?.ptr(), null(), 0))? };
+            ep.wait_connected(timeout)
+        }))
     }
 }
 
@@ -215,7 +278,7 @@ pub struct Endpoint {
     pending: Option<Buffer>,
     binding: Binding,
     pub(crate) completions: Fid<fid_cq>,
-    pub(crate) max_depth: usize,
+    pub(crate) max_depths: QueueDepths,
     pub(crate) protocol: u32,
     pub(crate) stream_role: Option<Role>,
     pub(crate) ring_order: RingOrder,
@@ -226,7 +289,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    const DEFAULT_DEPTH: usize = 128;
+    pub(crate) const DEFAULT_DEPTH: usize = 128;
     pub(crate) const INITIAL_RECV_ID: usize = 1;
 
     pub(crate) fn prepost_recv(&mut self, len: usize) -> Result<()> {
@@ -253,14 +316,14 @@ impl Endpoint {
         self.pending.take()
     }
 
-    fn open(fabric: &Fabric, info: &Info, wait: fi_wait_obj, depth: usize) -> Result<Self> {
+    fn open(fabric: &Fabric, info: &Info, wait: fi_wait_obj, queues: QueueRequest) -> Result<Self> {
         let domain = fabric.domain_for(info)?;
         let binding = if fabric.info.is_rdm() {
             Binding::Datagram(AddressVector::open(&domain, fabric.info.address()?)?)
         } else {
             Binding::Connected(Fid::events(fabric, wait)?)
         };
-        let (max_depth, protocol, stream_role, ring_order, ordered_fin) = unsafe {
+        let (max_depths, protocol, stream_role, ring_order, ordered_fin) = unsafe {
             let info = info.0.as_ref();
             let attr = info
                 .ep_attr
@@ -288,7 +351,7 @@ impl Endpoint {
             };
             // Reserve both directions on the combined CQ before enabling the endpoint.
             (
-                tx.size.min(rx.size).min(depth),
+                queues.resolve(tx.size, rx.size)?,
                 attr.protocol,
                 stream_role,
                 ring_order(
@@ -301,7 +364,7 @@ impl Endpoint {
                 tx.msg_order & rx.msg_order & u64::from(FI_ORDER_SAW) != 0,
             )
         };
-        let completions = Fid::completions(&domain, 2 * max_depth, wait)?;
+        let completions = Fid::completions(&domain, max_depths.send + max_depths.recv, wait)?;
         let ep = unsafe {
             Fid::open("fi_endpoint", |out| {
                 fi_endpoint(domain.resources.raw.ptr(), info.0.as_ptr(), out, null_mut())
@@ -312,7 +375,7 @@ impl Endpoint {
             pending: None,
             binding,
             completions,
-            max_depth,
+            max_depths,
             protocol,
             stream_role,
             ring_order,

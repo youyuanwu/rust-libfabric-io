@@ -1,8 +1,8 @@
 //! Endpoint conversion, completion polling and protocol lifetime for all streams.
 
-use super::{ByteStream, FRAME_SIZE, Role, Shared, State, Transport, WINDOW, credit};
+use super::{ByteStream, FRAME_SIZE, Role, SendRecvConfig, Shared, State, Transport, credit};
 use crate::completion::Slot;
-use crate::endpoint::Operation;
+use crate::endpoint::{Operation, QueueDepths};
 use crate::threading::Access;
 use crate::{AsyncEndpoint, CompletionDriver, Endpoint, Error, Local, Received, Result, Threading};
 use futures_util::task::AtomicWaker;
@@ -10,6 +10,7 @@ use libfabric_io_sys::{FI_RECV, FI_SEND, FI_WRITE};
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::pin;
 use std::task::{Context, Poll};
 
@@ -24,10 +25,21 @@ pub(super) struct Protocol<M: Threading> {
     pub(super) shared: M::Ptr<Shared<M>>,
     pub(super) endpoint: AsyncEndpoint<M>,
     pub(super) role: Role,
+    initial_receives: VecDeque<Slot<M>>,
     finished: bool,
 }
 
 impl Endpoint {
+    pub(super) fn message_stream<M: Threading>(
+        self,
+        config: SendRecvConfig,
+        establish: impl FnOnce(&Endpoint) -> Result<()>,
+    ) -> Result<(ByteStream<M>, StreamDriver<M>)> {
+        let (stream, driver) = self.stream::<M>(|_| Ok(Transport::Messages(config)))?;
+        driver.protocol.endpoint.with_endpoint(establish)?;
+        Ok((stream, driver))
+    }
+
     pub(super) fn stream<M: Threading>(
         mut self,
         prepare: impl FnOnce(&mut Self) -> Result<Transport<M>>,
@@ -41,26 +53,32 @@ impl Endpoint {
             ));
         }
         let transport = prepare(&mut self)?;
-        let depth = match transport {
-            Transport::Messages => WINDOW.min(self.max_async_depth()),
-            Transport::Credit(_) => credit::DEPTH,
-            Transport::Read(ref ring) => ring.depth(),
+        let depths = match transport {
+            Transport::Messages(_) => self.max_depths,
+            Transport::Credit(_) => QueueDepths::symmetric(credit::DEPTH),
+            Transport::Read(ref ring) => QueueDepths::symmetric(ring.depth()),
         };
-        let (endpoint, completions) = self.into_mode::<M>(depth)?;
+        let (endpoint, completions) = self.into_mode::<M>(depths)?;
         let mut state = State::<M>::default();
-        let direction = match transport {
-            Transport::Messages => {
-                for _ in 0..depth {
-                    state.spare.push(endpoint.slot(FRAME_SIZE, FI_RECV)?);
+        let mut initial_receives = VecDeque::new();
+        let send = match transport {
+            Transport::Messages(config) => {
+                initial_receives.reserve(depths.recv);
+                state.spare.reserve(depths.recv);
+                for _ in 0..depths.recv {
+                    let mut slot = endpoint.slot(config.recv.buffer_size, FI_RECV)?;
+                    slot.prepost_recv(&endpoint)?;
+                    initial_receives.push_back(slot);
                 }
-                Some(FI_SEND)
+                Some((FI_SEND, depths.send, config.send.buffer_size))
             }
-            Transport::Credit(_) => Some(FI_WRITE),
+            Transport::Credit(_) => Some((FI_WRITE, credit::SLOTS, FRAME_SIZE)),
             Transport::Read(_) => None,
         };
-        if let Some(direction) = direction {
-            for _ in 0..depth.min(WINDOW) {
-                let mut slot = endpoint.slot(FRAME_SIZE, direction)?;
+        if let Some((direction, count, size)) = send {
+            state.send_spares.reserve(count);
+            for _ in 0..count {
+                let mut slot = endpoint.slot(size, direction)?;
                 slot.clear();
                 state.send_spares.push(slot);
             }
@@ -77,6 +95,7 @@ impl Endpoint {
             shared: shared.clone(),
             endpoint,
             role,
+            initial_receives,
             finished: false,
         };
         Ok((
@@ -90,8 +109,18 @@ impl Endpoint {
 }
 
 impl<M: Threading> StreamDriver<M> {
+    /// Return the local and peer addresses, rejecting a stream from another connection.
+    pub fn connection_addrs(&self, stream: &ByteStream<M>) -> Result<(SocketAddr, SocketAddr)> {
+        if !std::ptr::eq(&*stream.0, &*self.protocol.shared) {
+            return Err(Error::InvalidArgument("stream and driver do not match"));
+        }
+        self.protocol
+            .endpoint
+            .with_endpoint(|ep| Ok((ep.local_addr()?, ep.peer_addr()?)))
+    }
+
     /// Run with runtime-independent busy polling.
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(mut self) -> Result<()> {
         let result = self.protocol.drive(self.completions.run()).await;
         self.protocol.finish(result)
     }
@@ -99,7 +128,7 @@ impl<M: Threading> StreamDriver<M> {
     /// Park on Tokio wait descriptors from `connect_fd` or `accept_fd`.
     /// Shared drivers await blocking retirement even on a protocol error.
     #[cfg(feature = "tokio")]
-    pub async fn run_tokio(self) -> Result<()> {
+    pub async fn run_tokio(mut self) -> Result<()> {
         let result = self.protocol.drive(self.completions.progress_tokio()).await;
         self.protocol
             .finish(self.completions.finish_tokio(result).await)
@@ -107,9 +136,10 @@ impl<M: Threading> StreamDriver<M> {
 }
 
 impl<M: Threading> Protocol<M> {
-    async fn drive(&self, completions: impl Future<Output = Result<()>>) -> Result<()> {
+    async fn drive(&mut self, completions: impl Future<Output = Result<()>>) -> Result<()> {
         let mut completions = pin!(completions);
-        let mut exchange = pin!(self.exchange());
+        let posted = std::mem::take(&mut self.initial_receives);
+        let mut exchange = pin!(self.exchange(posted));
         let mut exchanged = false;
         poll_fn(|cx| {
             // The two protocol loops share this task; application I/O wakes it directly.
@@ -152,11 +182,11 @@ impl<M: Threading> Protocol<M> {
         Ok(())
     }
 
-    async fn exchange(&self) -> Result<()> {
+    async fn exchange(&self, posted: VecDeque<Slot<M>>) -> Result<()> {
         match &self.shared.transport {
             Transport::Credit(ring) => ring.exchange(self).await,
             Transport::Read(ring) => ring.exchange(self).await,
-            Transport::Messages => self.exchange_messages().await,
+            Transport::Messages(_) => self.exchange_messages(posted).await,
         }
     }
 
@@ -172,7 +202,12 @@ impl<M: Threading> Protocol<M> {
         &self,
         mut post: impl FnMut(&mut Slot<M>, &mut Context<'_>) -> Result<bool>,
     ) -> Result<Slot<M>> {
-        let mut posted = VecDeque::<Slot<M>>::with_capacity(WINDOW);
+        let count = match &self.shared.transport {
+            Transport::Messages(config) => config.send.buffer_count,
+            Transport::Credit(_) => credit::SLOTS,
+            Transport::Read(_) => unreachable!("read ring has its own sender"),
+        };
+        let mut posted = VecDeque::<Slot<M>>::with_capacity(count);
         poll_fn(|cx| {
             let mut state = self.shared.state.access();
             let mut wake = false;
@@ -231,5 +266,142 @@ impl<M: Threading> Drop for Protocol<M> {
         if !self.finished {
             self.shared.fail(io::ErrorKind::ConnectionAborted);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FabricInfo, TrySubmitError};
+    use futures_util::io::{AsyncReadExt, AsyncWriteExt};
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn tcp(infos: Vec<FabricInfo>) -> FabricInfo {
+        infos
+            .into_iter()
+            .find(|i| i.provider_name() == c"tcp")
+            .expect("TCP loopback")
+    }
+
+    fn check_preposted<M: Threading>(driver: &StreamDriver<M>, send: usize, recv: usize) {
+        let state = driver.protocol.shared.state.access();
+        assert_eq!(
+            state.send_spares.len() + usize::from(state.output.is_some()),
+            send
+        );
+        assert_eq!(driver.protocol.initial_receives.len(), recv);
+        assert!(matches!(
+            driver.protocol.endpoint.try_recv(vec![0]),
+            Err(TrySubmitError::WouldBlock(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_pools_and_insufficient_provider_queues_fail_before_connect() -> Result<()> {
+        let listener = tcp(FabricInfo::for_listen(([127, 0, 0, 1], 0).into())?)
+            .open()?
+            .listen()?;
+        let fabric = tcp(FabricInfo::for_connect(listener.local_addr()?)?).open()?;
+        for depth in [0, usize::MAX, (i32::MAX as usize - 3) / 2 + 1] {
+            assert!(SendRecvConfig::for_depth(depth).is_err());
+        }
+        let mut config = SendRecvConfig::default();
+        config.recv.buffer_count = i32::MAX as usize;
+        assert!(matches!(
+            fabric.connect_stream::<Local>(WAIT, config),
+            Err(Error::InvalidArgument(_))
+        ));
+        config.recv.buffer_count = 8;
+        config.send.buffer_size = 0;
+        assert!(matches!(
+            fabric.connect_stream::<Local>(WAIT, config),
+            Err(Error::InvalidArgument(_))
+        ));
+        config.send.buffer_size = FRAME_SIZE;
+        for send in [true, false] {
+            let mut large = config;
+            let pool = if send {
+                &mut large.send
+            } else {
+                &mut large.recv
+            };
+            pool.buffer_count = 1_000_000;
+            assert!(matches!(
+                fabric.connect_stream::<Local>(WAIT, large),
+                Err(Error::QueueCapacity { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_establishment_releases_the_preposted_window() -> Result<()> {
+        let listener = tcp(FabricInfo::for_listen(([127, 0, 0, 1], 0).into())?)
+            .open()?
+            .listen()?;
+        let fabric = tcp(FabricInfo::for_connect(listener.local_addr()?)?).open()?;
+        // Leave the request unaccepted so the provider times out waiting for FI_CONNECTED.
+        let config = SendRecvConfig::default();
+        let (ep, connect) = fabric.prepare_connect(
+            Duration::from_millis(100),
+            libfabric_io_sys::FI_WAIT_UNSPEC,
+            crate::endpoint::QueueRequest::Exact(config.queue_depths(Role::Connector)?),
+        )?;
+        let domain = std::sync::Arc::downgrade(&ep.domain().resources);
+        let result = ep.message_stream::<Local>(config, connect);
+        assert!(matches!(result, Err(Error::Timeout("fi_eq_sread"))));
+        // Every live slot retains the domain, including any pending CQ entries.
+        assert!(domain.upgrade().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn message_window_is_charged_before_either_driver_runs() -> Result<()> {
+        let mut listener = tcp(FabricInfo::for_listen(([127, 0, 0, 1], 0).into())?)
+            .open()?
+            .listen()?;
+        let addr = listener.local_addr()?;
+        let mut config = SendRecvConfig::for_depth(9)?;
+        config.send.buffer_size = 3;
+        let peer = std::thread::spawn(move || {
+            tcp(FabricInfo::for_connect(addr)?)
+                .open()?
+                .connect_stream::<crate::Shared>(WAIT, config)
+        });
+        let mut server_config = SendRecvConfig::default();
+        server_config.recv.buffer_size = 3;
+        let (mut server, accept) = listener.accept_stream::<Local>(WAIT, server_config)?;
+        let (mut client, connect) = peer.join().unwrap()?;
+        check_preposted(&connect, 10, 21);
+        check_preposted(&accept, 1, 10);
+
+        let io = async {
+            let bytes: Vec<u8> = (1..=100).collect();
+            let n = client
+                .write_vectored(&[io::IoSlice::new(&bytes[..1]), io::IoSlice::new(&bytes[1..])])
+                .await
+                .unwrap();
+            assert_eq!(n, 3);
+            client.write_all(&bytes[n..]).await.unwrap();
+            client.close().await.unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"ok");
+        };
+        let read = async {
+            let mut bytes = Vec::new();
+            server.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, (1..=100).collect::<Vec<_>>());
+            server.write_all(b"ok").await.unwrap();
+            server.close().await.unwrap();
+        };
+        tokio::time::timeout(WAIT, async {
+            let (a, b, (), ()) = tokio::join!(connect.run(), accept.run(), io, read);
+            a.and(b)
+        })
+        .await
+        .expect("preposted stream stalled")
     }
 }

@@ -171,14 +171,37 @@ async fn exchange(endpoint: Endpoint) -> Result<Vec<u8>> {
 
 ## SEND/RECV byte streams
 
-Call `into_stream()` on each newly connected `FI_EP_MSG` endpoint. It
-requires ordered SENDs, support for 64 KiB messages and no published regions.
-It returns a `ByteStream` and a `StreamDriver` (also available under the
+Use the dedicated constructors on both peers. They post the full receive
+window after `fi_enable` and before `fi_connect` or `fi_accept`, so a peer
+can send immediately even if the local driver has not yet been polled.
+
+| Progress | Connector | Acceptor |
+|---|---|---|
+| `driver.run()` | `fabric.connect_stream::<Local>(timeout, config)?` | `listener.accept_stream::<Local>(timeout, config)?` |
+| `driver.run_tokio()` | `fabric.connect_stream_fd::<Shared>(timeout, config)?` | `listener.accept_stream_fd::<Shared>(timeout, config)?` |
+
+Both modes support `Local` and `Shared`. Setup remains synchronous. The
+constructors return an error if the initial window cannot be posted.
+**API change:** select SEND/RECV when connecting or accepting, not by
+converting an already established endpoint. Pass a `SendRecvConfig` to
+each constructor. The wire protocol is unchanged.
+
+`SendRecvConfig::default()` uses one send and eight base receive slots.
+`SendRecvConfig::for_depth(n)?` uses `n + 1` send and `max(8, 2*n)` base
+receive slots. Both add three receives on the connector and two on the
+acceptor. Use `config.queue_depths(StreamRole::Connector)?` or
+`StreamRole::Acceptor` to budget the actual queues. The provider must
+support each requested depth; neither direction is silently capped.
+
+Each pool's `buffer_size` defaults to 64 KiB. For small records, set
+`config.send.buffer_size` and `config.recv.buffer_size` to smaller positive
+sizes. Every send must fit the peer's receive buffer; sizes are not negotiated.
+
+Streams require ordered SENDs, support for 64 KiB messages and no published
+regions. Setup returns a `ByteStream` and a `StreamDriver` (also available under the
 original names `SendRecvStream` and `SendRecvDriver`). Drive them concurrently
-on the same thread. For a `ByteStream<Shared>` and `StreamDriver<Shared>`
-that can run on different workers, use `into_shared_stream()`,
-`into_shared_credit_ring()` or `into_shared_read_ring()` instead of the
-corresponding local constructor. The same transport requirements and
+on the same thread for `Local`. Select `Shared` to run the stream and
+driver on different workers. The same transport requirements and
 shutdown rules apply. The stream driver handles both the byte protocol and
 native completion queues; do not create a separate completion driver.
 
@@ -190,16 +213,17 @@ the caller's original allocation and retain their independent ticket semantics.
 
 The stream implements `futures_io::AsyncRead` and `AsyncWrite`, including
 vectored writes. The `tokio` feature adds Tokio's I/O traits and FD waits.
-For example, with a connection from `connect_fd` and Tokio's `io-util`,
+For example, with `connect_stream_fd` and Tokio's `io-util`,
 `macros` and `time` features:
 
 ```rust
-use libfabric_io::Endpoint;
+use libfabric_io::{Fabric, Local, SendRecvConfig};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-async fn request(endpoint: Endpoint) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let (mut stream, driver) = endpoint.into_stream()?;
+async fn request(fabric: &Fabric) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let config = SendRecvConfig::for_depth(4)?;
+    let (mut stream, driver) = fabric.connect_stream_fd::<Local>(Duration::from_secs(5), config)?;
     let io = async move {
         stream.write_all(b"hello").await?;
         stream.shutdown().await?;
@@ -216,9 +240,7 @@ async fn request(endpoint: Endpoint) -> Result<Vec<u8>, Box<dyn std::error::Erro
 ```
 
 The server can read until EOF before writing its reply. Use `driver.run()`
-for runtime-independent busy polling. Both modes use up to eight 64 KiB
-slots per direction (1 MiB total at full depth), capped by the endpoint's
-queue depth. The driver preposts the receive window and reposts each slot
+for runtime-independent busy polling. The driver reposts each receive slot
 only after the application consumes or discards its last byte. It accepts
 one queued message at a time and can pipeline sends in the remaining slots.
 Writes may accept a prefix;
@@ -241,8 +263,8 @@ See the [stream tests](libfabric-io/tests/stream.rs) for TCP and RXE examples.
 ## Credit-controlled RMA byte streams
 
 Use `FabricInfo::for_listen_rma` and `FabricInfo::for_connect_rma`, then
-replace `endpoint.into_stream()?` in the example above with
-`endpoint.into_credit_ring()?` **on both peers**. The same stream traits,
+call `endpoint.into_credit_ring()?` on each connected endpoint, or
+`endpoint.into_shared_credit_ring()?` for movable streams. The same stream traits,
 driver modes, half-close and release semantics apply. Drive setup and I/O
 concurrently with a caller-owned timeout. There is no protocol fallback.
 
@@ -373,14 +395,17 @@ use the credit ring there instead.
 stream for tonic 0.14. It enables Tokio in `libfabric-io`; the core crate
 still builds without Tokio when used independently.
 
-Call `FabricStream::new(endpoint, protocol)` on the thread that owns a
-fresh connection. Use `Protocol::SendRecv`, `CreditRing` or `ReadRing` on
-both peers, with the discovery and provider requirements described above.
+Select the byte protocol on both peers using the constructors above.
+Pass the resulting `(ByteStream, StreamDriver)` pair to `FabricStream::new`
+on the thread that owns the connection. For example, use
+`FabricStream::new(listener.accept_stream_fd(timeout, config)?)?` for SEND/RECV.
+The adapter no longer takes an endpoint and a separate protocol selector.
 Only the returned `FabricStream` can move between threads. Drive the
 `FabricDriver` on its owner thread with `run()` (busy) or `run_tokio()`
-(`connect_fd` / `accept_fd`). No adapter spawns a task or thread.
+(the `_fd` constructors). No adapter spawns a task or thread.
 
-Alternatively, `FabricStream::new_shared(endpoint, protocol)` returns the
+Alternatively, `FabricStream::new_shared(pair)` takes the corresponding
+`(ByteStream<Shared>, StreamDriver<Shared>)` pair and returns the
 same tonic-facing type backed directly by a shared byte stream, plus a
 movable `StreamDriver<Shared>`. This path needs `FI_THREAD_SAFE`, avoids
 the duplex pipe and flushes through local transport completion. Both modes
@@ -402,16 +427,15 @@ For example, this handles a single client request on a dedicated owner
 thread with a caller-supplied function that selects and connects a provider:
 
 ```rust
-use libfabric_io::Endpoint;
-use libfabric_io_tonic::{ConnectRequest, FabricStream, Protocol};
+use libfabric_io::{ByteStream, StreamDriver};
+use libfabric_io_tonic::{ConnectRequest, FabricStream};
 use std::{io, net::SocketAddr};
 
 async fn serve_request(
     request: ConnectRequest,
-    connect_fd: impl FnOnce(SocketAddr) -> libfabric_io::Result<Endpoint>,
+    connect_fd: impl FnOnce(SocketAddr) -> libfabric_io::Result<(ByteStream, StreamDriver)>,
 ) -> io::Result<()> {
-    let connection = connect_fd(request.address())
-        .and_then(|ep| FabricStream::new(ep, Protocol::SendRecv));
+    let connection = connect_fd(request.address()).and_then(FabricStream::new);
     match connection {
         Ok((stream, driver)) => {
             request.respond(Ok(stream))?;

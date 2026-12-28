@@ -44,10 +44,12 @@ setup, not to which side writes or closes first.
 ## Queue and memory rules
 
 The endpoint reserves a combined completion queue (CQ) before enabling it.
-Let `D` be the smaller of the provider's transmit and receive depths and
+Dedicated SEND/RECV streams request the sum of their independently checked
+[send and receive depths](send-recv.md#setup-and-capacity). For other endpoints,
+let `D` be the smaller of the provider's transmit and receive depths and
 the constructor's cap (128 for generic endpoints, 258 for dedicated read
-rings). The CQ requests `2*D` entries, plus 128 for RMA endpoints using
-unsolicited WRITE notifications. The **stream** can use smaller independent
+rings). Those endpoints request `2*D` entries. RMA endpoints using
+unsolicited WRITE notifications add 128 entries. The **stream** can use smaller independent
 transmit and receive budgets. Do not confuse these with application depth.
 
 Both rings use RMA discovery on Linux x86-64 or AArch64. Require
