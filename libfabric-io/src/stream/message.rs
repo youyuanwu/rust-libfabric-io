@@ -223,9 +223,7 @@ impl<M: Threading> Protocol<M> {
     }
 
     async fn send(&self) -> Result<()> {
-        let mut fin = self
-            .payloads(|slot, cx| slot.post_or_retry(&self.endpoint, Operation::Send(None), cx))
-            .await?;
+        let mut fin = self.payloads().await?;
         fin.post(&self.endpoint, Operation::Send(None)).await?;
         fin.wait().await?;
         self.sent_fin();

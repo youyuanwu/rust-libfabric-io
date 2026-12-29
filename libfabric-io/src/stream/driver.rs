@@ -1,18 +1,18 @@
 //! Endpoint conversion, completion polling and protocol lifetime for all streams.
 
-use super::{ByteStream, FRAME_SIZE, Role, SendRecvConfig, Shared, State, Transport, credit};
+use super::{ByteStream, Role, SendRecvConfig, Shared, State, Transport};
 use crate::completion::Slot;
 use crate::endpoint::{Operation, QueueDepths};
 use crate::threading::Access;
 use crate::{AsyncEndpoint, CompletionDriver, Endpoint, Error, Local, Received, Result, Threading};
 use futures_util::task::AtomicWaker;
-use libfabric_io_sys::{FI_RECV, FI_SEND, FI_WRITE};
+use libfabric_io_sys::{FI_RECV, FI_SEND};
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::task::{Context, Poll};
+use std::task::Poll;
 
 /// Owns protocol progress and completion polling, including after the stream is dropped.
 #[must_use = "drive run() or run_tokio() alongside stream I/O"]
@@ -55,30 +55,22 @@ impl Endpoint {
         let transport = prepare(&mut self)?;
         let depths = match transport {
             Transport::Messages(_) => self.max_depths,
-            Transport::Credit(_) => QueueDepths::symmetric(credit::DEPTH),
             Transport::Read(ref ring) => QueueDepths::symmetric(ring.depth()),
         };
         let (endpoint, completions) = self.into_mode::<M>(depths)?;
         let mut state = State::<M>::default();
         let mut initial_receives = VecDeque::new();
-        let send = match transport {
-            Transport::Messages(config) => {
-                initial_receives.reserve(depths.recv);
-                state.spare.reserve(depths.recv);
-                for _ in 0..depths.recv {
-                    let mut slot = endpoint.slot(config.recv.buffer_size, FI_RECV)?;
-                    slot.prepost_recv(&endpoint)?;
-                    initial_receives.push_back(slot);
-                }
-                Some((FI_SEND, depths.send, config.send.buffer_size))
+        if let Transport::Messages(config) = transport {
+            initial_receives.reserve(depths.recv);
+            state.spare.reserve(depths.recv);
+            for _ in 0..depths.recv {
+                let mut slot = endpoint.slot(config.recv.buffer_size, FI_RECV)?;
+                slot.prepost_recv(&endpoint)?;
+                initial_receives.push_back(slot);
             }
-            Transport::Credit(_) => Some((FI_WRITE, credit::SLOTS, FRAME_SIZE)),
-            Transport::Read(_) => None,
-        };
-        if let Some((direction, count, size)) = send {
-            state.send_spares.reserve(count);
-            for _ in 0..count {
-                let mut slot = endpoint.slot(size, direction)?;
+            state.send_spares.reserve(depths.send);
+            for _ in 0..depths.send {
+                let mut slot = endpoint.slot(config.send.buffer_size, FI_SEND)?;
                 slot.clear();
                 state.send_spares.push(slot);
             }
@@ -184,7 +176,6 @@ impl<M: Threading> Protocol<M> {
 
     async fn exchange(&self, posted: VecDeque<Slot<M>>) -> Result<()> {
         match &self.shared.transport {
-            Transport::Credit(ring) => ring.exchange(self).await,
             Transport::Read(ring) => ring.exchange(self).await,
             Transport::Messages(_) => self.exchange_messages(posted).await,
         }
@@ -198,13 +189,9 @@ impl<M: Threading> Protocol<M> {
 
     // One application-facing slot; rotate it on admission, not completion.
     // A sealed stream only hands the FIN slot back after all payloads retire.
-    pub(super) async fn payloads(
-        &self,
-        mut post: impl FnMut(&mut Slot<M>, &mut Context<'_>) -> Result<bool>,
-    ) -> Result<Slot<M>> {
+    pub(super) async fn payloads(&self) -> Result<Slot<M>> {
         let count = match &self.shared.transport {
             Transport::Messages(config) => config.send.buffer_count,
-            Transport::Credit(_) => credit::SLOTS,
             Transport::Read(_) => unreachable!("read ring has its own sender"),
         };
         let mut posted = VecDeque::<Slot<M>>::with_capacity(count);
@@ -236,7 +223,7 @@ impl<M: Threading> Protocol<M> {
                 drop(state);
             } else {
                 drop(state);
-                let accepted = post(&mut slot, cx)?;
+                let accepted = slot.post_or_retry(&self.endpoint, Operation::Send(None), cx)?;
                 let mut state = self.shared.state.access();
                 if accepted {
                     posted.push_back(slot);
@@ -272,6 +259,7 @@ impl<M: Threading> Drop for Protocol<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::FRAME_SIZE;
     use crate::{FabricInfo, TrySubmitError};
     use futures_util::io::{AsyncReadExt, AsyncWriteExt};
     use std::time::Duration;

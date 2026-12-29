@@ -161,7 +161,6 @@ impl ExportedRegion {
 pub(crate) struct RingMemory {
     grant: ExportedRegion,
     base: *const u8,
-    protocol: u32,
 }
 
 // SAFETY: the private receipt never reclaims the Vec. Retirement moves its
@@ -178,14 +177,15 @@ impl RingMemory {
         )) {
             return Err(Error::Unsupported("live RMA ring storage on this platform"));
         }
+        if ep.protocol != FI_PROTO_RDMA_CM_IB_RC {
+            return Err(Error::Unsupported(
+                "read ring requires RDMA CM InfiniBand RC",
+            ));
+        }
         let mut bytes = vec![0; size];
         let base = bytes.as_mut_ptr();
         let grant = ep.export(bytes, RemoteAccess::Write)?;
-        Ok(Self {
-            grant,
-            base,
-            protocol: ep.protocol,
-        })
+        Ok(Self { grant, base })
     }
 
     pub(crate) fn descriptor(&self) -> RemoteRegion {
@@ -200,30 +200,6 @@ impl RingMemory {
         // SAFETY: the private receipt pins initialized storage, disjoint from
         // dst. No reference to the externally writable bytes is ever formed.
         let mut src = unsafe { self.base.add(offset) };
-        #[cfg(target_os = "linux")]
-        if self.protocol == FI_PROTO_SOCK_TCP {
-            // A software provider may write on a progress thread. Volatile
-            // loads cannot synchronize with it. Ask Linux to copy instead.
-            let local = libc::iovec {
-                iov_base: dst.as_mut_ptr().cast(),
-                iov_len: dst.len(),
-            };
-            let remote = libc::iovec {
-                iov_base: src.cast_mut().cast(),
-                iov_len: dst.len(),
-            };
-            let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
-            if n < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if n as usize != dst.len() {
-                return Err(io::Error::other("short ring memory copy"));
-            }
-            return Ok(());
-        }
-        if self.protocol != FI_PROTO_RDMA_CM_IB_RC {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
         // RC assumes coherent device/kernel writes. The checked loads have
         // byte alignment and may observe torn bytes, never an invalid value.
         let (blocks, tail) = dst.as_chunks_mut::<16>();

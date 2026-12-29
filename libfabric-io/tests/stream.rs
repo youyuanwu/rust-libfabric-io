@@ -1,8 +1,8 @@
 use futures_util::FutureExt;
 use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 use libfabric_io::{
-    ByteStream, Endpoint, Error, Fabric, FabricInfo, Listener, Local, RemoteAccess, RemoteRegion,
-    SendRecvConfig, Shared, StreamDriver, Threading,
+    ByteStream, Endpoint, Error, Fabric, FabricInfo, Listener, Local, RemoteAccess, SendRecvConfig,
+    Shared, StreamDriver, Threading,
 };
 use std::ffi::CStr;
 use std::io::{ErrorKind, IoSlice};
@@ -127,20 +127,6 @@ fn endpoints(
         result?;
         client_result
     })
-}
-
-fn credit_pair(
-    provider: &'static CStr,
-    fd: bool,
-    client: impl AsyncFnOnce(Connection) -> Result + Send,
-    server: impl AsyncFnOnce(Connection) -> Result,
-) -> Result {
-    ring_pair(
-        provider,
-        fd,
-        async move |ep| client(ep.into_credit_ring()?).await,
-        async move |ep| server(ep.into_credit_ring()?).await,
-    )
 }
 
 async fn request((mut stream, driver): Connection) -> Result {
@@ -337,114 +323,6 @@ fn shared_messages_keep_unread_slots_after_retirement() -> Result {
         Ok(())
     }
     message_pair(c"verbs", false, exchange, exchange)
-}
-
-#[test]
-fn tcp_credit_half_close() -> Result {
-    credit_pair(c"tcp", false, request, respond)
-}
-
-#[test]
-fn verbs_credit_half_close() -> Result {
-    credit_pair(c"verbs", false, request, respond)
-}
-
-fn credit_window(provider: &'static CStr) -> Result {
-    let (resume, wait) = futures_channel::oneshot::channel();
-    ring_pair(
-        provider,
-        false,
-        async move |ep| {
-            let (mut stream, driver) = ep.into_credit_ring()?;
-            let io = async move {
-                for i in 0..8 {
-                    stream.write_all(&[i; 33]).await?;
-                }
-                stream.flush().await?;
-                stream.write_all(&[8; 33]).await?;
-                let mut ack = [0];
-                stream.read_exact(&mut ack).await?;
-                assert_eq!(ack, [1]);
-                // Keep driving both endpoints. Reading one byte must not
-                // release the rest of slot zero to the ninth WRITE.
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(20), stream.flush())
-                        .await
-                        .is_err()
-                );
-                resume.send(()).unwrap();
-                for i in 9..64 {
-                    stream.write_all(&[i; 33]).await?;
-                }
-                stream.close().await?;
-                let mut reply = Vec::new();
-                stream.read_to_end(&mut reply).await?;
-                assert_eq!(reply, (0..64).collect::<Vec<_>>());
-                Result::Ok(())
-            };
-            let (io, progress) = tokio::join!(io, driver.run());
-            progress?;
-            io
-        },
-        async move |ep| {
-            let (mut stream, driver) = ep.into_credit_ring()?;
-            let io = async move {
-                let mut data = vec![0];
-                stream.read_exact(&mut data).await?;
-                stream.write_all(&[1]).await?;
-                wait.await?;
-                stream.read_to_end(&mut data).await?;
-                assert_eq!(data, (0..64).flat_map(|i| [i; 33]).collect::<Vec<_>>());
-                for i in 0..64 {
-                    stream.write_all(&[i]).await?;
-                }
-                Result::Ok(())
-            };
-            let (io, progress) = tokio::join!(io, driver.run());
-            progress?;
-            io
-        },
-    )
-}
-
-#[test]
-fn tcp_credit_partial_slot_and_wrap() -> Result {
-    credit_window(c"tcp")
-}
-
-#[test]
-fn verbs_credit_partial_slot_and_wrap() -> Result {
-    credit_window(c"verbs")
-}
-
-#[test]
-fn credit_read_after_driver_retirement() -> Result {
-    async fn exchange(ep: Endpoint) -> Result {
-        let (mut stream, driver) = ep.into_credit_ring()?;
-        stream.write_all(b"still readable").await?;
-        let (close, progress) = tokio::join!(stream.close(), driver.run());
-        progress?;
-        close?;
-        let mut data = Vec::new();
-        stream.read_to_end(&mut data).await?;
-        assert_eq!(data, b"still readable");
-        Ok(())
-    }
-    ring_pair(c"tcp", false, exchange, exchange)
-}
-
-#[test]
-fn credit_requires_rma_discovery() -> Result {
-    async fn check(ep: Endpoint) -> Result {
-        assert!(matches!(ep.into_credit_ring(), Err(Error::Unsupported(_))));
-        Ok(())
-    }
-    endpoints(
-        c"tcp",
-        false,
-        async |fabric| check(fabric.connect(WAIT)?).await,
-        async |mut listener| check(listener.accept(WAIT)?).await,
-    )
 }
 
 #[test]
@@ -705,81 +583,6 @@ fn read_ring_partial_consumption_and_padding() -> Result {
     )
 }
 
-fn credit_peer(ep: &mut Endpoint) -> libfabric_io::Result<(RemoteRegion, bool)> {
-    let mut token = [0; 29];
-    assert_eq!(ep.recv(&mut token, WAIT)?, token.len());
-    assert!(matches!(&token[..4], b"LFC1" | b"LFC2"));
-    let target = RemoteRegion::from_bytes(token[4..].try_into().unwrap())?;
-    let grant = ep.export(vec![0; target.capacity()], target.access())?;
-    token[4..].copy_from_slice(&grant.descriptor().to_bytes());
-    ep.send(&token, WAIT)?;
-    Ok((target, &token[..4] == b"LFC2"))
-}
-
-#[test]
-fn credit_delivers_payloads_before_fin_in_sequence_order() -> Result {
-    ring_pair(
-        c"tcp",
-        false,
-        async |mut ep| {
-            let (target, sequenced) = credit_peer(&mut ep)?;
-            let control = target.capacity() - 1;
-            let seq = if sequenced { 1_u64 << 32 } else { 0 };
-            if sequenced {
-                // Simulate CQ delivery of FIN and the second slot before the first.
-                ep.write_with_data(target, control, &[0], 2 * seq, WAIT)?;
-                ep.write_with_data(target, 65536, b"bc", seq | 2, WAIT)?;
-                ep.write_with_data(target, 0, b"a", 1, WAIT)?;
-            } else {
-                ep.write_with_data(target, 0, b"a", 1, WAIT)?;
-                ep.write_with_data(target, 65536, b"bc", 2, WAIT)?;
-                ep.write_with_data(target, control, &[0], 0, WAIT)?;
-            }
-            assert_eq!(ep.recv_write_data(WAIT)?, 0);
-            ep.write_with_data(target, control, &[0], (3 * seq) | 65537, WAIT)?;
-            assert_eq!(ep.recv_write_data(WAIT)?, seq | 65537);
-            Ok(())
-        },
-        async |ep| {
-            let (mut stream, driver) = ep.into_credit_ring()?;
-            let (close, progress) = tokio::join!(stream.close(), driver.run());
-            progress?;
-            close?;
-            let mut data = Vec::new();
-            stream.read_to_end(&mut data).await?;
-            assert_eq!(data, b"abc");
-            Ok(())
-        },
-    )
-}
-
-#[test]
-fn credit_rejects_unearned_advance() -> Result {
-    let (finish, wait) = futures_channel::oneshot::channel();
-    ring_pair(
-        c"tcp",
-        false,
-        async move |mut ep| {
-            let (target, _) = credit_peer(&mut ep)?;
-            ep.write_with_data(target, target.capacity() - 1, &[0], 0x8000_0001, WAIT)?;
-            wait.await?;
-            Ok(())
-        },
-        async move |ep| {
-            let (mut stream, driver) = ep.into_credit_ring()?;
-            let mut byte = [0];
-            let (read, progress) = tokio::join!(stream.read(&mut byte), driver.run());
-            assert!(matches!(
-                progress,
-                Err(Error::Unexpected("invalid credit advance"))
-            ));
-            assert_eq!(read.unwrap_err().kind(), ErrorKind::InvalidData);
-            finish.send(()).unwrap();
-            Ok(())
-        },
-    )
-}
-
 async fn release((stream, driver): Connection) -> Result {
     drop(stream);
     driver.run().await?;
@@ -805,11 +608,6 @@ fn release_drains_unread_peer_data() -> Result {
 }
 
 #[test]
-fn credit_release_returns_capacity_for_unread_data() -> Result {
-    credit_pair(c"tcp", false, release, send_after_release)
-}
-
-#[test]
 fn disconnect_without_fin_is_not_eof() -> Result {
     endpoints(
         c"tcp",
@@ -823,33 +621,6 @@ fn disconnect_without_fin_is_not_eof() -> Result {
                 listener.accept_stream::<Local>(WAIT, SendRecvConfig::default())?;
             let mut buf = [0; 1];
             let (read, progress) = tokio::join!(stream.read(&mut buf), driver.run());
-            assert!(progress.is_err());
-            assert_eq!(read.unwrap_err().kind(), ErrorKind::UnexpectedEof);
-            Ok(())
-        },
-    )
-}
-
-#[cfg(feature = "tokio")]
-#[test]
-fn shared_fd_credit_disconnect_after_setup_is_not_eof() -> Result {
-    ring_pair(
-        c"tcp",
-        true,
-        async |mut ep| {
-            credit_peer(&mut ep)?;
-            assert_eq!(ep.recv_write_data(WAIT)?, 1);
-            ep.close()?;
-            Ok(())
-        },
-        async |ep| {
-            let (mut stream, driver) = ep.into_shared_credit_ring()?;
-            let mut byte = [0];
-            let io = async {
-                stream.write_all(b"x").await?;
-                stream.read(&mut byte).await
-            };
-            let (read, progress) = tokio::join!(io, driver.run_tokio());
             assert!(progress.is_err());
             assert_eq!(read.unwrap_err().kind(), ErrorKind::UnexpectedEof);
             Ok(())
@@ -974,13 +745,7 @@ fn shared_streams_interoperate_with_local_drivers() -> Result {
         progress.await??;
         Ok(())
     }
-    message_pair(c"tcp", true, shared, duplex)?;
-    ring_pair(
-        c"tcp",
-        true,
-        async |ep| shared(ep.into_shared_credit_ring()?).await,
-        async |ep| duplex(ep.into_credit_ring()?).await,
-    )
+    message_pair(c"tcp", true, shared, duplex)
 }
 
 #[cfg(feature = "tokio")]
@@ -1010,18 +775,6 @@ fn tokio_full_duplex_fd() -> Result {
 #[test]
 fn tokio_verbs_full_duplex_fd() -> Result {
     message_pair(c"verbs", true, duplex, duplex)
-}
-
-#[cfg(feature = "tokio")]
-#[test]
-fn tokio_tcp_credit_duplex_fd() -> Result {
-    credit_pair(c"tcp", true, duplex, duplex)
-}
-
-#[cfg(feature = "tokio")]
-#[test]
-fn tokio_verbs_credit_duplex_fd() -> Result {
-    credit_pair(c"verbs", true, duplex, duplex)
 }
 
 #[cfg(feature = "tokio")]

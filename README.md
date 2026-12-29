@@ -5,11 +5,11 @@ An independent Rust workspace for [libfabric](https://github.com/ofiwg/libfabric
 and completion-based async messaging, byte streams, tagged transfers,
 reliable datagrams, RMA and 64-bit atomics over
 [libfabric-io-sys](libfabric-io-sys/), the raw C API.
-[libfabric-io-tonic](libfabric-io-tonic/) adapts the three byte streams
+[libfabric-io-tonic](libfabric-io-tonic/) adapts both byte streams
 for [tonic gRPC](#tonic-grpc).
 
 See the [stream protocol specifications](docs/protocol/README.md) for
-[SEND/RECV](docs/protocol/send-recv.md), [LFC1/LFC2 credit rings](docs/protocol/credit-ring.md)
+[SEND/RECV](docs/protocol/send-recv.md)
 and [LFR2 read rings](docs/protocol/read-ring.md), including wire examples
 and shutdown sequences.
 
@@ -58,15 +58,13 @@ separate physical cores and writes results under `build/bench/`.
 
 ```sh
 just init
-just bench collect --local --device rxe0 --flavor fabric-local,fabric,rdma \
+just bench sweep --local --device rxe0 --flavor fabric-read,rdma-read-fd \
   --threads 1 --connections 1 --in-flight 4 --payload 64
 ```
 
-`fabric-local` runs streams and drivers on a single `LocalSet` owner
-(`--threading local`); `fabric` schedules them on the Tokio worker pool
-(`--threading shared`). This compares scheduling as well as ownership.
-`rdma` is the native read-ring control. See the [flavor table](https://github.com/youyuanwu/net-bench#comparisons-scaling-and-experiments)
-for SEND/RECV, credit-ring and busy-poll variants. Run each worker count
+`fabric-read` and `rdma-read-fd` use dedicated FD polling. See the
+[flavor table](https://github.com/youyuanwu/net-bench#comparisons-scaling-and-experiments)
+for SEND/RECV and busy-poll variants. Run each worker count
 separately. Setup and a preflight echo precede measurement; the libfabric
 server exits after the requested connections drain.
 
@@ -205,7 +203,7 @@ driver on different workers. The same transport requirements and
 shutdown rules apply. The stream driver handles both the byte protocol and
 native completion queues; do not create a separate completion driver.
 
-All three stream transports reuse private buffers, their local memory
+Both stream transports reuse private buffers, their local memory
 registrations when required, and their completion state. The protocol and
 CQ run in the same driver task, so steady-state stream operations do not need
 individual completion channels. Ordinary endpoint submissions still return
@@ -260,62 +258,22 @@ requests in both directions to avoid exhausting the receive windows.
 
 See the [stream tests](libfabric-io/tests/stream.rs) for TCP and RXE examples.
 
-## Credit-controlled RMA byte streams
+## Pipelined read-ring streams
 
-Use `FabricInfo::for_listen_rma` and `FabricInfo::for_connect_rma`, then
-call `endpoint.into_credit_ring()?` on each connected endpoint, or
-`endpoint.into_shared_credit_ring()?` for movable streams. The same stream traits,
-driver modes, half-close and release semantics apply. Drive setup and I/O
-concurrently with a caller-owned timeout. There is no protocol fallback.
-
-Each endpoint publishes eight 64 KiB slots and one control byte. A nonempty
-write uses one slot, even for a short prefix. Eight private 64 KiB send
-slots allow the driver to pipeline WRITEs, recycling each source only on
-local completion. It can fill all eight remote slots without a credit round
-trip. Partial reads retain the slot. Consuming
-or discarding the last byte returns credit; local WRITE completion does not.
-Keep reads progressing during large full-duplex writes.
-
-The credit-ring protocols are specific to this library, not compatible with
-verbs `rdma-io` rings. Both peers must select the same version:
-
-- Each peer sends `LFC1` or `LFC2` followed by a 25-byte write-only region descriptor.
-  Subsequent events all use ordered `fi_writedata`, including controls.
-  TCP delivers unsolicited events; `FI_RX_CQ_DATA` endpoints prepost and
-  replenish notification receives before spending or returning credit.
-- In the low 32 bits of CQ data, `1..=65536` gives the payload length in the next cyclic slot.
-  Controls write one ignored byte outside the slots: bit 31 marks a
-  cumulative credit count modulo 2^31, zero is FIN, and 65537 is DRAINED.
-  After both FINs and outstanding credit sends complete, the connector
-  sends DRAINED, the acceptor replies with DRAINED, and the connector
-  disconnects. Unread slots remain available after successful retirement.
-- `LFC2` uses the high 32 bits for a per-direction sequence starting at zero
-  and wrapping modulo 2^32. The receiver restores posting order across payloads
-  and controls before interpreting any notification.
-
-Requires Linux x86-64 or AArch64, ordered connected RMA, at least four
-bytes of CQ data and queue depth 19. On RDMA CM InfiniBand RC with
-`FI_RX_CQ_DATA`, both rings consume receive slots in posting order, even
-when completions arrive out of order. This path does not require the
-deprecated `FI_ORDER_STRICT` completion attribute. Posted RC and providers
-with strict completion order use `LFC1`. TCP without strict completion order
-(including libfabric 2.1) uses `LFC2` and requires eight bytes of CQ data.
-
-Both rings were tested on RXE and Azure MANA with libfabric 1.17 and 2.1.
+The read ring consumes `FI_RX_CQ_DATA` receive slots in posting order even
+when completions arrive out of order. Posted RC does not require the
+deprecated `FI_ORDER_STRICT` completion attribute.
+The read ring was tested on RXE and Azure MANA with libfabric 1.17 and 2.1.
 On MANA, FD polling also needs the independent
 [rdma-core idle CQ rearm fix](https://github.com/linux-rdma/rdma-core/commit/2e9811b6e7feaa33db8b65ca652a6cbccbe7ce11)
 on both hosts. Busy polling does not use CQ notifications.
 
 The library holds its own heap allocation through each checked copy into
-the caller's buffer. TCP uses Linux `process_vm_readv` on the **current
-process** because a provider thread may be writing concurrently. Restricting
-that syscall can cause reads to fail. RDMA CM InfiniBand RC assumes coherent
-device or kernel writes and uses volatile loads. Neither path borrows the
-published payload or guarantees a snapshot if the peer overwrites it.
+the caller's buffer. RDMA CM InfiniBand RC assumes coherent device or kernel
+writes and uses volatile loads. This does not borrow the published payload
+or guarantee a snapshot if the peer overwrites it.
 The [registration retirement assumptions](#remote-memory-access) still
 apply.
-
-## Pipelined read-ring streams
 
 Use RMA discovery and select the read ring **before** connection
 establishment on both ends of an RDMA CM InfiniBand RC connection.
@@ -355,7 +313,7 @@ It assumes coherent, **untorn aligned words within an eight-byte READ** during C
 updates. Libfabric has no capability bit for this property. The sender
 rejects samples outside the ring or between record boundaries, but cannot
 detect a torn value that looks like a valid boundary. TCP is rejected;
-use the credit ring there instead.
+use SEND/RECV there instead.
 
 - The `LFR2` token contains a native-endian `u16` value of 1, a big-endian
   `u16` notification window (minimum three) and two
