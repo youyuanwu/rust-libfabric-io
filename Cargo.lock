@@ -390,7 +390,6 @@ dependencies = [
  "futures-channel",
  "futures-io",
  "futures-util",
- "libc",
  "libfabric-io-sys",
  "socket2",
  "thiserror",

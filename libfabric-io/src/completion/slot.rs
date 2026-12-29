@@ -341,7 +341,7 @@ mod tests {
             tag: None,
             source: None,
         };
-        // Credit-ring posts empty receives; read-ring reserves one byte for FIN.
+        // Exercise both empty receives and read-ring slots with room for FIN.
         let empty = || Slot::<Local>::new(&domain, 0, FI_RECV);
         for mut slots in [
             VecDeque::from([empty()?, empty()?]),

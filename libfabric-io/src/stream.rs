@@ -12,7 +12,6 @@ use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-mod credit;
 mod driver;
 mod message;
 mod read;
@@ -40,7 +39,6 @@ struct State<M: Threading> {
     readable: VecDeque<Frame<M>>,
     spare: Vec<Slot<M>>,
     offset: usize,
-    consumed: u32,
     read_tail: usize,
     // Empty means writable, nonempty means queued, None means posted.
     output: Option<Slot<M>>,
@@ -56,7 +54,6 @@ struct State<M: Threading> {
 
 enum Transport<M: Threading> {
     Messages(SendRecvConfig),
-    Credit(credit::Ring),
     Read(Box<read::Ring<M>>),
 }
 
@@ -82,12 +79,6 @@ impl<M: Threading> Shared<M> {
 pub struct ByteStream<M: Threading = Local>(M::Ptr<Shared<M>>);
 
 impl Endpoint {
-    /// Dedicate a connected RMA endpoint to a credit-controlled byte ring.
-    /// Both peers must select this transport and drive setup concurrently.
-    pub fn into_credit_ring(self) -> Result<(ByteStream, StreamDriver)> {
-        self.stream(|ep| credit::Ring::new(ep).map(Transport::Credit))
-    }
-
     /// Pipeline WRITEs while sampling the peer's consumed head and reposts.
     /// Requires coherent RDMA CM InfiniBand RC, untorn aligned words within
     /// eight-byte remote reads and matching native byte order. TCP is not supported.
@@ -96,13 +87,6 @@ impl Endpoint {
     /// when possible: an already connected endpoint cannot prepost the setup receive.
     pub fn into_read_ring(self) -> Result<(ByteStream, StreamDriver)> {
         self.read_ring(read::ESTABLISHED_WINDOW)
-    }
-
-    /// Like [`Self::into_credit_ring`], with a movable stream and driver.
-    pub fn into_shared_credit_ring(
-        self,
-    ) -> Result<(ByteStream<crate::Shared>, StreamDriver<crate::Shared>)> {
-        self.stream(|ep| credit::Ring::new(ep).map(Transport::Credit))
     }
 
     /// Like [`Self::into_read_ring`], with a movable stream and driver.
@@ -152,12 +136,10 @@ impl<M: Threading> ByteStream<M> {
         match msg {
             Frame::Message(msg) => msg.copy_into(state.offset, dst),
             Frame::Slot { offset, .. } => {
-                let memory = match &self.0.transport {
-                    Transport::Credit(ring) => &ring.memory,
-                    Transport::Read(ring) => &ring.memory,
-                    Transport::Messages(_) => unreachable!("slot belongs to a ring"),
+                let Transport::Read(ring) = &self.0.transport else {
+                    unreachable!("slot belongs to a ring")
                 };
-                if let Err(error) = memory.copy_into(offset + state.offset, dst) {
+                if let Err(error) = ring.memory.copy_into(offset + state.offset, dst) {
                     drop(state);
                     self.0.fail(error.kind());
                     return Poll::Ready(Err(error));
@@ -171,8 +153,6 @@ impl<M: Threading> ByteStream<M> {
                 Frame::Slot { .. } => {
                     if let Transport::Read(ring) = &self.0.transport {
                         ring.release(&state);
-                    } else {
-                        state.consumed = state.consumed.wrapping_add(1);
                     }
                 }
             }
@@ -192,16 +172,15 @@ impl<M: Threading> ByteStream<M> {
         if state.sealed || state.failure.is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if let Transport::Read(ring) = &self.0.transport {
-            drop(state);
-            return ring.poll_write(&self.0, cx, slices);
-        }
-        let Some(buf) = state.output.as_mut().filter(|buf| buf.len() == 0) else {
-            return Poll::Pending;
-        };
         let limit = match &self.0.transport {
             Transport::Messages(config) => config.send.buffer_size,
-            _ => FRAME_SIZE,
+            Transport::Read(ring) => {
+                drop(state);
+                return ring.poll_write(&self.0, cx, slices);
+            }
+        };
+        let Some(buf) = state.output.as_mut().filter(|buf| buf.len() == 0) else {
+            return Poll::Pending;
         };
         let n = slices
             .iter()
@@ -244,7 +223,6 @@ impl<M: Threading> Drop for ByteStream<M> {
             let mut state = self.0.state.access();
             state.released = true;
             state.sealed = true;
-            state.consumed = state.consumed.wrapping_add(state.readable.len() as u32);
             while let Some(frame) = state.readable.pop_front() {
                 if let Frame::Message(slot) = frame {
                     state.spare.push(slot);

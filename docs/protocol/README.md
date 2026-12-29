@@ -2,16 +2,17 @@
 
 Choose the same protocol on both peers of a fresh connected `FI_EP_MSG`
 endpoint. The wire contract here is expressed in **libfabric operations**,
-not provider packet headers. These rings are not compatible with native
-`rdma-io` rings or Linux rsocket. There is no automatic protocol detection
+not provider packet headers. The read ring is not compatible with native
+`rdma-io` or Linux rsocket. There is no automatic protocol detection
 or fallback. A message stream can mistake a ring token for application data.
 
 | Protocol | Setup SEND | Data transfer | Flow control | Finish barrier |
 |---|---|---|---|---|
 | [SEND/RECV](send-recv.md) | None | Plain SEND | Reuse receive buffers after consumption | Acceptor sends DRAINED |
-| [Credit ring](credit-ring.md) | 29 bytes, `LFC1` or `LFC2` | WRITE with CQ data into cyclic slots | Cumulative slot credits | Connector sends DRAINED, acceptor replies |
 | [Read ring](read-ring.md) | 58 bytes, `LFR2` | WRITE with CQ data into a byte ring | READ consumed head and receive repost count | Connector reads READY |
 
+The credit-ring protocols (`LFC1` and `LFC2`) are retired. Migrate both
+peers to the same protocol. Use SEND/RECV on TCP.
 See the [API examples](../../README.md#sendrecv-byte-streams) and
 [stream tests](../../libfabric-io/tests/stream.rs). The diagrams show
 one possible ordering. **Connector** and **acceptor** refer to connection
@@ -52,9 +53,9 @@ rings). Those endpoints request `2*D` entries. RMA endpoints using
 unsolicited WRITE notifications add 128 entries. The **stream** can use smaller independent
 transmit and receive budgets. Do not confuse these with application depth.
 
-Both rings use RMA discovery on Linux x86-64 or AArch64. Require
+The read ring uses RMA discovery on Linux x86-64 or AArch64. Require
 `FI_ORDER_WAW`, `FI_ORDER_WAS`, ordered WRITEs up to at least 64 KiB and
-at least four bytes of CQ data. The individual specifications add further
+at least four bytes of CQ data. The [read-ring specification](read-ring.md) adds further
 restrictions. CQ words are numeric API values, not serialized token bytes.
 
 ### Region descriptor
@@ -70,13 +71,13 @@ Each descriptor is exactly 25 bytes. Byte ranges are half-open.
 
 Reject an unavailable key, zero or unrepresentable capacity, address
 overflow, unknown access or a grant differing from the required access
-and capacity. The rings use only `01` and `02`. A descriptor cannot prove
+and capacity. The read ring uses only `01` and `02`. A descriptor cannot prove
 that the peer registered the claimed range or will respect ownership.
 The reader copies out of published storage; it never borrows mutable
 peer-written bytes. A notification is not a snapshot.
 
 Keep pending buffers and registrations alive until completion or safe
-endpoint retirement. Neither FIN nor a returned credit revokes remote
+endpoint retirement. Neither FIN nor a head update revokes remote
 access. If closing cannot establish safe retirement, retain the storage.
 Shared Tokio drivers offload retirement to bounded blocking jobs; local
 and busy drivers retire inline. This does not change the peer protocol.

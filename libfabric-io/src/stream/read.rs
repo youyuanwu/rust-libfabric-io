@@ -77,10 +77,8 @@ pub(super) struct Ring<M: Threading> {
 
 impl<M: Threading> Ring<M> {
     fn validate(ep: &Endpoint, depth: usize) -> Result<()> {
-        if ep.ring_order != crate::endpoint::RingOrder::Ordered
-            || !ep.ordered_fin
+        if !ep.ordered_ring
             || !ep.domain().supports_rma()
-            || !ep.domain().write_data_requires_recv()
             || ep.domain().cq_data_size() < 4
             || ep.max_async_depth() < depth
         {

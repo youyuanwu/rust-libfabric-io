@@ -212,17 +212,6 @@ fn tcp_messages_busy() -> TestResult {
 }
 
 #[test]
-fn tcp_credit_fd() -> TestResult {
-    exercise(
-        c"tcp",
-        true,
-        false,
-        |f| local(f.connect_fd(WAIT)?.into_credit_ring()?, true),
-        |l| local(l.accept_fd(WAIT)?.into_credit_ring()?, true),
-    )
-}
-
-#[test]
 fn verbs_read_fd() -> TestResult {
     exercise(
         c"verbs",
@@ -246,13 +235,6 @@ fn shared_direct_grpc() -> TestResult {
             )
         },
         |l| shared(l.accept_stream(WAIT, SendRecvConfig::for_depth(4)?)?, false),
-    )?;
-    exercise(
-        c"tcp",
-        true,
-        true,
-        |f| shared(f.connect_fd(WAIT)?.into_shared_credit_ring()?, true),
-        |l| shared(l.accept_fd(WAIT)?.into_shared_credit_ring()?, true),
     )?;
     exercise(
         c"verbs",
