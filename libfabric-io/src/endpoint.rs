@@ -22,7 +22,9 @@ pub struct Listener {
 /// Per-endpoint operation limits, including protocol headroom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueDepths {
+    /// Transmit entries for messages, RMA operations and atomics.
     pub send: usize,
+    /// Receive entries, including any slots reserved for protocol notifications.
     pub recv: usize,
 }
 
@@ -80,6 +82,7 @@ impl Fabric {
         Ok(endpoint)
     }
 
+    /// Create a passive message endpoint from listener-side discovery results.
     pub fn listen(self) -> Result<Listener> {
         if !self.info.source || self.info.is_rdm() {
             return Err(Error::InvalidArgument(
@@ -102,6 +105,7 @@ impl Fabric {
         })
     }
 
+    /// Establish a message connection to the discovered destination, waiting up to `timeout`.
     pub fn connect(&self, timeout: Duration) -> Result<Endpoint> {
         self.connect_with_wait(timeout, FI_WAIT_UNSPEC, Endpoint::DEFAULT_DEPTH, |_| Ok(()))
     }
@@ -410,6 +414,7 @@ impl Endpoint {
         Ok(())
     }
 
+    /// Query the socket address assigned to this endpoint by the provider.
     pub fn local_addr(&self) -> Result<SocketAddr> {
         local_addr(self.ep()?)
     }
@@ -436,6 +441,7 @@ impl Endpoint {
         }
     }
 
+    /// Return the resource domain that owns this endpoint.
     pub fn domain(&self) -> &Domain {
         &self.domain
     }
@@ -446,11 +452,13 @@ impl Endpoint {
         Ok(())
     }
 
+    /// Send an untagged datagram to a registered peer and wait for local completion.
     pub fn send_to(&mut self, peer: SocketAddr, message: &[u8], timeout: Duration) -> Result<()> {
         self.transfer(message.to_vec(), Operation::SendTo(peer), timeout)?;
         Ok(())
     }
 
+    /// Send a tagged message to the connected peer and wait for local completion.
     pub fn send_tagged(&mut self, tag: u64, message: &[u8], timeout: Duration) -> Result<()> {
         self.transfer(
             message.to_vec(),
@@ -460,6 +468,7 @@ impl Endpoint {
         Ok(())
     }
 
+    /// Send a tagged datagram to a registered peer and wait for local completion.
     pub fn send_tagged_to(
         &mut self,
         peer: SocketAddr,
@@ -502,6 +511,7 @@ impl Endpoint {
         Ok((info.len, info.cq_data))
     }
 
+    /// Receive an untagged message and its completion metadata, including the source when known.
     pub fn recv_from(&mut self, dest: &mut [u8], timeout: Duration) -> Result<ReceiveInfo> {
         self.receive(dest, Operation::Recv, timeout)
     }

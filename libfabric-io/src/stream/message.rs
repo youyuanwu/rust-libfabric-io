@@ -19,13 +19,16 @@ const DRAINED: u8 = 2;
 pub struct PoolConfig {
     /// Bytes per slot (1 to 65,536). Each SEND must fit the peer's receive slot.
     pub buffer_size: usize,
+    /// Number of slots in the pool before protocol headroom is added.
     pub buffer_count: usize,
 }
 
 /// Local SEND/RECV pools. Neither sizes nor counts are negotiated on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SendRecvConfig {
+    /// Local buffers available for outstanding SEND operations.
     pub send: PoolConfig,
+    /// Base receive window, excluding deferred repost and shutdown slots.
     pub recv: PoolConfig,
 }
 
@@ -57,6 +60,20 @@ impl SendRecvConfig {
     }
 
     /// Include one delayed repost, FIN and (on the connector) DRAINED.
+    ///
+    /// Budget both sides before opening a stream. The request depth is not
+    /// the number of receive slots required by the provider.
+    ///
+    /// ```
+    /// use libfabric_io::{QueueDepths, SendRecvConfig, StreamRole};
+    ///
+    /// # fn main() -> libfabric_io::Result<()> {
+    /// let config = SendRecvConfig::for_depth(4)?;
+    /// assert_eq!(config.queue_depths(StreamRole::Connector)?, QueueDepths { send: 5, recv: 11 });
+    /// assert_eq!(config.queue_depths(StreamRole::Acceptor)?, QueueDepths { send: 5, recv: 10 });
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn queue_depths(self, role: Role) -> Result<QueueDepths> {
         for pool in [self.send, self.recv] {
             if !(1..=FRAME_SIZE).contains(&pool.buffer_size)

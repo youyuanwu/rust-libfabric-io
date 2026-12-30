@@ -12,7 +12,9 @@ use tonic::transport::server::Connected;
 /// Available in the extensions of an incoming tonic request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FabricConnectInfo {
+    /// Local address of the established fabric connection.
     pub local_addr: SocketAddr,
+    /// Address of the peer supplied by the connected endpoint.
     pub remote_addr: SocketAddr,
 }
 

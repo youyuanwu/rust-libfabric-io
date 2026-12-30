@@ -2,6 +2,31 @@
 //! [`FabricDriver`] or [`FabricStream::new_shared`] with a movable driver.
 //! Drive it independently of the server or channel until it finishes.
 //! No tasks are spawned here.
+//!
+//! # Handle a client connection request
+//!
+//! For each request from [`FabricConnector::channel`], open a fresh stream
+//! on the owner thread. Return the tonic side before driving the connection.
+//! This example uses a local stream with waitable completion FDs.
+//!
+//! ```no_run
+//! use libfabric_io::{ByteStream, StreamDriver};
+//! use libfabric_io_tonic::{ConnectRequest, FabricStream};
+//! use std::{io, net::SocketAddr};
+//!
+//! async fn serve_request(
+//!     request: ConnectRequest,
+//!     connect_fd: impl FnOnce(SocketAddr) -> libfabric_io::Result<(ByteStream, StreamDriver)>,
+//! ) -> io::Result<()> {
+//!     match connect_fd(request.address()).and_then(FabricStream::new) {
+//!         Ok((stream, driver)) => {
+//!             request.respond(Ok(stream))?;
+//!             driver.run_tokio().await
+//!         }
+//!         Err(error) => request.respond(Err(error)),
+//!     }
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -37,6 +62,7 @@ pub struct ConnectRequest {
 }
 
 impl ConnectRequest {
+    /// Destination IP address and port requested by the tonic channel.
     pub fn address(&self) -> SocketAddr {
         self.address
     }

@@ -25,7 +25,9 @@ pub(crate) const FRAME_SIZE: usize = 64 * 1024;
 /// Determines the receive headroom for a stream connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
+    /// Initiates the connection and receives the peer's DRAINED reply.
     Connector,
+    /// Accepts the connection and sends DRAINED after draining the stream.
     Acceptor,
 }
 

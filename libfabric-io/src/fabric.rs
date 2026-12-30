@@ -73,18 +73,22 @@ impl FabricInfo {
         Self::discover(None, true, 0)
     }
 
+    /// Discover message providers that can listen on the local address.
     pub fn for_listen(addr: SocketAddr) -> Result<Vec<Self>> {
         Self::discover(Some(addr), true, 0)
     }
 
+    /// Discover message providers that can reach the destination address.
     pub fn for_connect(addr: SocketAddr) -> Result<Vec<Self>> {
         Self::discover(Some(addr), false, 0)
     }
 
+    /// Find listener configurations supporting tagged messages at the local address.
     pub fn for_listen_tagged(addr: SocketAddr) -> Result<Vec<Self>> {
         Self::discover(Some(addr), true, TAGGED_CAPS)
     }
 
+    /// Find connections supporting tagged messages to the destination.
     pub fn for_connect_tagged(addr: SocketAddr) -> Result<Vec<Self>> {
         Self::discover(Some(addr), false, TAGGED_CAPS)
     }
@@ -94,10 +98,12 @@ impl FabricInfo {
         Self::discover(Some(addr), true, RDM_CAPS)
     }
 
+    /// Enumerate local IPv4 reliable datagram providers with tagged and untagged messaging.
     pub fn local_ipv4_rdm() -> Result<Vec<Self>> {
         Self::discover(None, true, RDM_CAPS)
     }
 
+    /// Whether this discovery result describes a reliable datagram endpoint.
     pub fn is_rdm(&self) -> bool {
         self.extra_caps == RDM_CAPS
     }
@@ -122,10 +128,12 @@ impl FabricInfo {
         Self::discover(None, true, ATOMIC_CAPS)
     }
 
+    /// Find listener configurations supporting remote memory access and native atomics.
     pub fn for_listen_atomic(addr: SocketAddr) -> Result<Vec<Self>> {
         Self::discover(Some(addr), true, ATOMIC_CAPS)
     }
 
+    /// Find connections supporting remote memory access and native atomics.
     pub fn for_connect_atomic(addr: SocketAddr) -> Result<Vec<Self>> {
         Self::discover(Some(addr), false, ATOMIC_CAPS)
     }
@@ -251,14 +259,17 @@ impl FabricInfo {
         }
     }
 
+    /// Return the provider name, including any utility provider layers.
     pub fn provider_name(&self) -> &CStr {
         unsafe { CStr::from_ptr((*(*self.raw.0.as_ptr()).fabric_attr).prov_name) }
     }
 
+    /// Return the provider's resource domain name.
     pub fn domain_name(&self) -> &CStr {
         unsafe { CStr::from_ptr((*(*self.raw.0.as_ptr()).domain_attr).name) }
     }
 
+    /// Open the selected fabric and retain its discovery information.
     pub fn open(self) -> Result<Fabric> {
         let raw = unsafe {
             Fid::open("fi_fabric", |out| {
@@ -280,10 +291,12 @@ pub struct Fabric {
 }
 
 impl Fabric {
+    /// Return the discovery result used to open this fabric.
     pub fn info(&self) -> &FabricInfo {
         &self.info
     }
 
+    /// Open a resource domain using this fabric's selected attributes.
     pub fn open_domain(&self) -> Result<Domain> {
         self.domain_for(&self.info.raw)
     }
@@ -371,14 +384,17 @@ impl Domain {
         &self.resources._fabric
     }
 
+    /// Whether the provider requires local buffers to be registered before use.
     pub fn requires_local_registration(&self) -> bool {
         self.local_mr
     }
 
+    /// Whether discovery negotiated remote memory access.
     pub fn supports_rma(&self) -> bool {
         self.extra_caps & u64::from(FI_RMA) != 0
     }
 
+    /// Whether discovery negotiated tagged message operations.
     pub fn supports_tagged(&self) -> bool {
         self.extra_caps & TAGGED_CAPS != 0
     }

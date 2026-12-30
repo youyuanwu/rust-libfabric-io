@@ -13,6 +13,40 @@ See the [stream protocol specifications](docs/protocol/README.md) for
 and [LFR2 read rings](docs/protocol/read-ring.md), including wire examples
 and shutdown sequences.
 
+In the [net-bench](https://github.com/youyuanwu/net-bench) 64-byte echo test on Azure MANA,
+`fabric-read` reached [1,655,621 echoes/s](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/azure-mana-f2als-v7/current/peak-throughput.md#best-confirmed-loads),
+**4.53x** the independently tuned kernel TCP peak.
+
+## Architecture
+
+```text
++--------------------------------+--------------------------------+
+| gRPC via libfabric-io-tonic    | Direct libfabric-io users      |
++--------------------------------+--------------------------------+
+                |                                 |
+                v                                 v
++--------------------------------+--------------------------------+
+| libfabric-io byte streams      | libfabric-io operations        |
+| SEND/RECV or LFR2 read-ring    | Messages, tags, RMA, atomics   |
+| StreamDriver                   | Sync or async completion API   |
++--------------------------------+--------------------------------+
+                |                                 |
+                v                                 v
++-----------------------------------------------------------------+
+| libfabric-io-sys: Rust bindings to the libfabric C API          |
++-----------------------------------------------------------------+
+                                 |
+                                 v
++-----------------------------------------------------------------+
+| libfabric provider (e.g. TCP or verbs), selected by capability  |
++-----------------------------------------------------------------+
+```
+
+Applications can also use [byte streams](#sendrecv-byte-streams) without
+gRPC. Each stream driver handles both the protocol and its completion
+queues. For [async messages](#async-messages), the application drives a
+`CompletionDriver` instead.
+
 ## Build and test
 
 Rustup and [CI](.github/workflows/ci.yml) use the version pinned in
@@ -62,9 +96,9 @@ just bench sweep --local --device rxe0 --flavor fabric-read,rdma-read-fd \
   --threads 1 --connections 1 --in-flight 4 --payload 64
 ```
 
-`fabric-read` and `rdma-read-fd` use dedicated FD polling. See the
-[flavor table](https://github.com/youyuanwu/net-bench#comparisons-scaling-and-experiments)
-for SEND/RECV and busy-poll variants. Run each worker count
+`fabric-read` and `rdma-read-fd` use dedicated FD polling. Use
+`fabric-send` for SEND/RECV or `fabric-read-busy` for busy polling.
+Run each worker count
 separately. Setup and a preflight echo precede measurement; the libfabric
 server exits after the requested connections drain.
 

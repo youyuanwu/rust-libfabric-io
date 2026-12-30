@@ -39,6 +39,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
 
+      - name: Check public API documentation
+        env:
+          RUSTDOCFLAGS: -D warnings -D missing-docs
+        run: cargo doc --locked --release --workspace --exclude libfabric-io-sys --lib --all-features --no-deps
+
       - name: Test Rust workspace with the TCP provider
         env:
           FI_PROVIDER: tcp

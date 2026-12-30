@@ -22,7 +22,9 @@ pub(crate) use slot::Slot;
 /// The original receive allocation and the length of the received message.
 #[derive(Debug)]
 pub struct Received {
+    /// Allocation supplied when posting the receive, including any unused capacity.
     pub buffer: Vec<u8>,
+    /// Number of bytes placed in `buffer`, zero for a remote WRITE notification.
     pub len: usize,
     /// `Write` means the receive was consumed without modifying its buffer.
     pub cq_data: Option<CqData>,
@@ -51,11 +53,13 @@ impl<T, M: Threading> Future for Submitted<T, M> {
     }
 }
 
+/// Failure to submit an operation without waiting for queue capacity.
 #[derive(Debug, thiserror::Error)]
 pub enum TrySubmitError<B = Vec<u8>> {
     /// No operation was posted. Returns the supplied buffer, or `()` for atomics.
     #[error("submission would block")]
     WouldBlock(B),
+    /// Validation or submission failed rather than encountering temporary backpressure.
     #[error(transparent)]
     Failed(#[from] Error),
 }
@@ -245,6 +249,7 @@ impl<M: Threading> AsyncEndpoint<M> {
             .add_peer(peer)
     }
 
+    /// Try to post an untagged message to a peer in the datagram address vector.
     pub fn try_send_to(
         &self,
         peer: SocketAddr,
@@ -253,11 +258,13 @@ impl<M: Threading> AsyncEndpoint<M> {
         self.post(data, Operation::SendTo(peer), |done| done.buffer)
     }
 
+    /// Wait for admission and local completion of a datagram send, returning its allocation.
     pub async fn send_to(&self, peer: SocketAddr, data: Vec<u8>) -> Result<Vec<u8>> {
         self.submit(data, Operation::SendTo(peer), |done| done.buffer)
             .await
     }
 
+    /// Try to post a tagged message on a connected endpoint.
     pub fn try_send_tagged(
         &self,
         tag: u64,
@@ -268,6 +275,7 @@ impl<M: Threading> AsyncEndpoint<M> {
         })
     }
 
+    /// Send a tagged message and recover its buffer on local completion.
     pub async fn send_tagged(&self, tag: u64, data: Vec<u8>) -> Result<Vec<u8>> {
         self.submit(data, Operation::TaggedSend { peer: None, tag }, |done| {
             done.buffer
@@ -275,6 +283,7 @@ impl<M: Threading> AsyncEndpoint<M> {
         .await
     }
 
+    /// Try to post a tagged datagram to a peer in the address vector.
     pub fn try_send_tagged_to(
         &self,
         peer: SocketAddr,
@@ -291,6 +300,7 @@ impl<M: Threading> AsyncEndpoint<M> {
         )
     }
 
+    /// Send a tagged datagram and recover its buffer on local completion.
     pub async fn send_tagged_to(
         &self,
         peer: SocketAddr,
@@ -308,6 +318,7 @@ impl<M: Threading> AsyncEndpoint<M> {
         .await
     }
 
+    /// Try to post a tagged receive, ignoring the tag bits selected by `ignore`.
     pub fn try_recv_tagged(
         &self,
         tag: u64,
@@ -339,6 +350,7 @@ impl<M: Threading> AsyncEndpoint<M> {
         self.post(data, Operation::Send(None), |done| done.buffer)
     }
 
+    /// Try to send a message with a data word for the peer's completion queue.
     pub fn try_send_with_data(
         &self,
         message: Vec<u8>,
@@ -361,6 +373,7 @@ impl<M: Threading> AsyncEndpoint<M> {
             .await
     }
 
+    /// Send a message with remote completion data and recover its buffer on local completion.
     pub async fn send_with_data(&self, message: Vec<u8>, data: u64) -> Result<Vec<u8>> {
         self.submit(message, Operation::Send(Some(data)), |done| done.buffer)
             .await
@@ -413,6 +426,7 @@ impl<M: Threading> AsyncEndpoint<M> {
         Ok(grant)
     }
 
+    /// Try to read `buffer.len()` bytes from the remote byte offset into `buffer`.
     pub fn try_read(
         &self,
         remote: RemoteRegion,
@@ -423,6 +437,7 @@ impl<M: Threading> AsyncEndpoint<M> {
         self.post(buffer, op, |done| done.buffer)
     }
 
+    /// Try to write `data` at the remote byte offset without notifying the peer's completion queue.
     pub fn try_write(
         &self,
         remote: RemoteRegion,
@@ -433,6 +448,8 @@ impl<M: Threading> AsyncEndpoint<M> {
         self.post(data, op, |done| done.buffer)
     }
 
+    /// Try to write `src` at the remote byte offset and deliver `data` to the peer's completion
+    /// queue.
     pub fn try_write_with_data(
         &self,
         remote: RemoteRegion,
@@ -466,6 +483,7 @@ impl<M: Threading> AsyncEndpoint<M> {
         self.submit(data, op, |done| done.buffer).await
     }
 
+    /// Write `src` with remote completion data. Local completion does not imply peer consumption.
     pub async fn write_with_data(
         &self,
         remote: RemoteRegion,
