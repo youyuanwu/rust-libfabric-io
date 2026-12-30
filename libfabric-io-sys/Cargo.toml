@@ -4,6 +4,7 @@ version = "0.0.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 description = "Raw Rust bindings to the OpenFabrics Interfaces (libfabric)"
 links = "fabric"
 build = "build.rs"

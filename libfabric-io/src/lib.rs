@@ -8,6 +8,26 @@
 //! For ordered byte I/O, use [`Fabric::connect_stream`] and [`Listener::accept_stream`]
 //! or [`Fabric::connect_read_ring`] and
 //! [`Listener::accept_read_ring`]. Drive the returned [`StreamDriver`] instead.
+//!
+//! # Send a message
+//!
+//! With a TCP provider and a listening message endpoint on the peer:
+//!
+//! ```no_run
+//! use libfabric_io::FabricInfo;
+//! use std::time::Duration;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let timeout = Duration::from_secs(5);
+//! let info = FabricInfo::for_connect("127.0.0.1:9000".parse()?)?
+//!     .into_iter()
+//!     .find(|info| info.provider_name() == c"tcp")
+//!     .ok_or("TCP provider unavailable")?;
+//! let mut endpoint = info.open()?.connect(timeout)?;
+//! endpoint.send(b"hello", timeout)?;
+//! # Ok(())
+//! # }
+//! ```
 
 mod atomic;
 mod completion;

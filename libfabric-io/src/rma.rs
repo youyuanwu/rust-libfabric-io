@@ -8,8 +8,11 @@ use std::sync::{Arc, Mutex};
 /// Permissions granted to the other endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteAccess {
+    /// Permit the peer to read the region.
     Read,
+    /// Permit the peer to write the region.
     Write,
+    /// Permit both ordinary remote reads and writes.
     ReadWrite,
     /// Dedicated native-endian u64 words for compare-and-swap and fetch-and-add.
     Atomic,
@@ -35,6 +38,7 @@ pub struct RemoteRegion {
 }
 
 impl RemoteRegion {
+    /// Validate a nonempty address range and key. Atomic regions must contain aligned 64-bit words.
     pub fn new(address: u64, key: u64, capacity: usize, access: RemoteAccess) -> Result<Self> {
         if capacity == 0 || address.checked_add(capacity as u64).is_none() {
             return Err(Error::InvalidArgument("invalid remote address range"));
@@ -57,15 +61,19 @@ impl RemoteRegion {
         })
     }
 
+    /// Base address or provider-relative offset from which transfers are addressed.
     pub fn address(self) -> u64 {
         self.address
     }
+    /// Provider key supplied by the exporting peer.
     pub fn key(self) -> u64 {
         self.key
     }
+    /// Size of the addressable region in bytes.
     pub fn capacity(self) -> usize {
         self.capacity
     }
+    /// Operations the peer advertised for this region.
     pub fn access(self) -> RemoteAccess {
         self.access
     }
@@ -85,6 +93,7 @@ impl RemoteRegion {
         bytes
     }
 
+    /// Decode and validate the 25-byte descriptor produced by [`Self::to_bytes`].
     pub fn from_bytes(bytes: [u8; 25]) -> Result<Self> {
         let access = match bytes[24] {
             1 => RemoteAccess::Read,
@@ -136,6 +145,7 @@ pub struct ExportedRegion {
 }
 
 impl ExportedRegion {
+    /// Copy the descriptor to advertise to the peer while the registration remains live.
     pub fn descriptor(&self) -> RemoteRegion {
         self.descriptor
     }

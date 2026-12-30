@@ -9,6 +9,7 @@ use std::ptr::{null, null_mut};
 /// Remote data is in host byte order. Zero is a valid value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CqData {
+    /// Completion data supplied by a SEND whose payload went to the receive buffer.
     Send(u64),
     /// The payload was placed in an exported region, not in the receive buffer.
     Write(u64),
@@ -18,9 +19,13 @@ pub enum CqData {
 /// when the RDM provider matches a peer in this endpoint's address vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReceiveInfo {
+    /// Bytes placed in the receive buffer, zero for a remote WRITE notification.
     pub len: usize,
+    /// Remote completion data, if supplied by the sender.
     pub cq_data: Option<CqData>,
+    /// Matched tag for a tagged receive, including bits ignored when matching.
     pub tag: Option<u64>,
+    /// Registered datagram peer identified by the provider, if available.
     pub source: Option<SocketAddr>,
 }
 

@@ -208,6 +208,7 @@ impl<M: crate::Threading> AsyncEndpoint<M> {
         .await
     }
 
+    /// Try to post a compare-and-swap at the remote byte offset. The ticket yields the old word.
     pub fn try_compare_and_swap(
         &self,
         remote: RemoteRegion,
@@ -218,6 +219,8 @@ impl<M: crate::Threading> AsyncEndpoint<M> {
         self.try_atomic(Atomic::new(remote, offset, swap, Some(compare))?)
     }
 
+    /// Try to add to the remote word at the byte offset. The ticket yields the value before
+    /// addition.
     pub fn try_fetch_and_add(
         &self,
         remote: RemoteRegion,
