@@ -2,6 +2,7 @@
 name = "libfabric-io-tonic"
 version = "0.0.1"
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
