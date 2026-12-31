@@ -4,6 +4,7 @@ members = ["libfabric-io-sys", "libfabric-io", "libfabric-io-tonic"]
 
 [workspace.package]
 edition = "2024"
+authors = ["youyuanwu@outlook.com"]
 license = "MIT"
 repository = "https://github.com/youyuanwu/rust-libfabric-io"
 
